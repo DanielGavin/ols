@@ -7748,3 +7748,19 @@ ast_hover_indexed_overload_uses_imports_from_its_source_file :: proc(t: ^testing
 
 	test.expect_hover(t, &source, "test.result: i16")
 }
+
+@(test)
+ast_hover_dereference_function_call :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		foo :: proc() -> ^int {
+			return nil
+		}
+
+		main :: proc() {
+			ba{*}r := foo()^
+		}
+		`,
+	}
+	test.expect_hover(t, &source, "test.bar: int")
+}
