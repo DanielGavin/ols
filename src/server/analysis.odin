@@ -1716,6 +1716,21 @@ resolve_value_type_expression :: proc(ast_context: ^AstContext, expr: ^ast.Expr)
 	return symbol, ok
 }
 
+resolve_operand_type :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> (Symbol, bool) {
+	out: Symbol
+	ok := internal_resolve_type_expression(ast_context, expr, &out)
+	if !ok {
+		return {}, false
+	}
+	if call, is_call := expr.derived.(^ast.Call_Expr); is_call {
+		return_types := get_proc_return_types(ast_context, out, call, true)
+		if len(return_types) == 1 {
+			return resolve_value_type_expression(ast_context, return_types[0])
+		}
+	}
+	return out, true
+}
+
 get_completed_call :: proc(expr: ^ast.Expr) -> (^ast.Call_Expr, bool) {
 	current := expr
 	for current != nil {
@@ -2053,18 +2068,14 @@ internal_resolve_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Ex
 		}
 		return ok
 	case ^ast.Deref_Expr:
-		ok := internal_resolve_type_expression(ast_context, v.expr, out)
-		out.pointers -= 1
+		out^, ok = resolve_operand_type(ast_context, v.expr)
+		if ok {
+			out.pointers -= 1
+			out.flags += {.Variable}
+		}
 		return ok
 	case ^ast.Paren_Expr:
-		ok = internal_resolve_type_expression(ast_context, v.expr, out)
-		if call, is_call := v.expr.derived.(^ast.Call_Expr); is_call {
-			return_types := get_proc_return_types(ast_context, out^, call, true)
-			if len(return_types) == 1 {
-				out^, ok = resolve_value_type_expression(ast_context, return_types[0])
-				return ok
-			}
-		}
+		out^, ok = resolve_operand_type(ast_context, v.expr)
 		return ok
 	case ^ast.Slice_Expr:
 		out^, ok = resolve_slice_expression(ast_context, v, v.expr)
