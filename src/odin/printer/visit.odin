@@ -1161,6 +1161,17 @@ visit_stmt :: proc(
 			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
 		}
 
+		if len(v.unroll_args) > 0 {
+			document = cons(document, text("#unroll("))
+			 for arg, i in v.unroll_args {
+				if i > 0 {
+					document = cons(document, text(", "))
+				}
+				document = cons(document, visit_expr(p, arg))
+			}
+			document = cons(document, text(")"), break_with_no_newline())
+		}
+
 		for_document := text("for")
 
 		if v.init != nil {
@@ -1196,31 +1207,6 @@ visit_stmt :: proc(
 		if !p.config.convert_do {
 			document = enforce_fit_if_do(v.body, document)
 		}
-	case ^ast.Unroll_Range_Stmt:
-		if v.label != nil {
-			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
-		}
-
-		document = cons(document, text("#unroll"))
-		document = cons_with_nopl(document, text("for"))
-
-		document = cons_with_nopl(document, visit_expr(p, v.val0))
-
-		if v.val1 != nil {
-			document = cons(document, cons_with_opl(text(","), visit_expr(p, v.val1)))
-		}
-
-		document = cons_with_nopl(document, text("in"))
-
-		document = cons_with_nopl(document, visit_expr(p, v.expr))
-
-		set_source_position(p, v.body.pos)
-		document = cons_with_nopl(document, visit_stmt(p, v.body))
-		set_source_position(p, v.body.end)
-
-		if !p.config.convert_do {
-			document = enforce_fit_if_do(v.body, document)
-		}
 	case ^ast.Range_Stmt:
 		if v.label != nil {
 			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
@@ -1228,6 +1214,21 @@ visit_stmt :: proc(
 
 		if v.reverse {
 			document = cons(document, text("#reverse"), break_with_no_newline())
+		}
+
+		if v.unroll || len(v.unroll_args) > 0 {
+			document = cons(document, text("#unroll"))
+			if len(v.unroll_args) > 0 {
+				document = cons(document, text("("))
+				 for arg, i in v.unroll_args {
+					if i > 0 {
+						document = cons(document, text(", "))
+					}
+					document = cons(document, visit_expr(p, arg))
+				}
+				document = cons(document, text(")"))
+			}
+			document = cons(document, break_with_no_newline())
 		}
 
 		range_document := text("for")
