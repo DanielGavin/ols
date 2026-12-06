@@ -1,20 +1,82 @@
 #+feature dynamic-literals
 package server
 
+import "core:fmt"
 import "core:log"
 import "core:odin/ast"
 import "core:odin/tokenizer"
 import "core:strings"
 
 import "src:common"
+import "src:spall"
 
-write_hover_content :: proc(ast_context: ^AstContext, symbol: Symbol) -> MarkupContent {
+write_hover_content :: proc(
+	ast_context: ^AstContext,
+	symbol: Symbol,
+	allocator := context.temp_allocator,
+	layout := "",
+) -> MarkupContent {
 	cat := construct_symbol_information(ast_context, symbol)
-	doc := construct_symbol_docs(symbol)
-	return build_markup_content(cat, doc)
+	doc := construct_symbol_docs(symbol, allocator)
+
+	if ast_context.show_layout {
+		layout := layout
+		if layout == "" {
+			layout = construct_symbol_layout(ast_context, symbol, allocator)
+		}
+		if layout != "" && cat != "" {
+			cat = append_first_line_comment(cat, layout, allocator)
+		}
+	}
+
+	return build_markup_content(cat, doc, allocator)
 }
 
-get_hover_information :: proc(document: ^Document, position: common.Position) -> (Hover, bool, bool) {
+write_field_hover_content :: proc(
+	ast_context: ^AstContext,
+	symbol: Symbol,
+	parent: SymbolStructValue,
+	field_index: int,
+) -> MarkupContent {
+	layout := ""
+	if ast_context.show_layout {
+		layout = construct_field_layout(ast_context, parent, field_index)
+	}
+	return write_hover_content(ast_context, symbol, layout = layout)
+}
+
+get_hover_information :: proc(
+	document: ^Document,
+	position: common.Position,
+	config: ^common.Config,
+) -> (
+	Hover,
+	bool,
+	bool,
+) {
+	hover, valid, ok := resolve_hover_information(document, position, config)
+	if valid {
+		return hover, valid, ok
+	}
+	if config.enable_compiler_semantics {
+		if entity, start, found := semantics_entity_at(document, position); found {
+			return semantics_hover(document, entity, start, config), true, true
+		}
+	}
+	return hover, valid, ok
+}
+
+resolve_hover_information :: proc(
+	document: ^Document,
+	position: common.Position,
+	config: ^common.Config,
+) -> (
+	Hover,
+	bool,
+	bool,
+) {
+	spall.trace(#procedure, document.fullpath)
+
 	hover := Hover {
 		contents = {kind = "plaintext"},
 	}
@@ -34,6 +96,7 @@ get_hover_information :: proc(document: ^Document, position: common.Position) ->
 	}
 
 	ast_context.position_hint = position_context.hint
+	ast_context.show_layout = config.enable_hover_layout
 
 	get_globals(document.ast, &ast_context)
 	get_locals(&ast_context, &position_context)
@@ -118,6 +181,15 @@ get_hover_information :: proc(document: ^Document, position: common.Position) ->
 		}
 	}
 
+	if position_context.label != nil && position_in_node(position_context.label, position_context.position) {
+		if symbol, ok := resolve_label(&ast_context, position_context.label.name); ok {
+			build_documentation(&ast_context, &symbol)
+			hover.contents = write_hover_content(&ast_context, symbol)
+			hover.range = common.get_token_range(position_context.label, ast_context.file.src)
+			return hover, true, true
+		}
+	}
+
 	if position_context.value_decl != nil && len(position_context.value_decl.names) != 0 {
 		if position_context.enum_type != nil {
 			if enum_symbol, ok := resolve_type_expression(&ast_context, position_context.value_decl.names[0]); ok {
@@ -174,7 +246,7 @@ get_hover_information :: proc(document: ^Document, position: common.Position) ->
 											construct_struct_field_symbol(&symbol, name, value, index)
 											build_documentation(&ast_context, &symbol, true)
 											hover.range = symbol.range
-											hover.contents = write_hover_content(&ast_context, symbol)
+											hover.contents = write_field_hover_content(&ast_context, symbol, value, index)
 											return hover, true, true
 										}
 									}
@@ -228,7 +300,7 @@ get_hover_information :: proc(document: ^Document, position: common.Position) ->
 									if symbol, ok := resolve_type_expression(&ast_context, v.types[i]); ok {
 										construct_struct_field_symbol(&symbol, comp_symbol.name, v, i)
 										build_documentation(&ast_context, &symbol, true)
-										hover.contents = write_hover_content(&ast_context, symbol)
+										hover.contents = write_field_hover_content(&ast_context, symbol, v, i)
 										return hover, true, true
 									}
 								}
@@ -325,7 +397,7 @@ get_hover_information :: proc(document: ^Document, position: common.Position) ->
 					if symbol, ok := resolve_type_expression(&ast_context, v.types[i]); ok {
 						construct_struct_field_symbol(&symbol, selector.name, v, i)
 						build_documentation(&ast_context, &symbol, true)
-						hover.contents = write_hover_content(&ast_context, symbol)
+						hover.contents = write_field_hover_content(&ast_context, symbol, v, i)
 						return hover, true, true
 					}
 				}
@@ -401,6 +473,18 @@ get_hover_information :: proc(document: ^Document, position: common.Position) ->
 					return hover, true, true
 				}
 			}
+		case SymbolBasicValue:
+			if selector.name == "any" {
+				name := field == "id" ? "typeid" : "rawptr"
+				symbol := Symbol {
+					name      = name,
+					pkg       = selector.pkg,
+					signature = name,
+					type      = .Field,
+				}
+				hover.contents = write_hover_content(&ast_context, symbol)
+				return hover, true, true
+			}
 		}
 	} else if position_context.implicit_selector_expr != nil {
 		implicit_selector := position_context.implicit_selector_expr
@@ -433,6 +517,13 @@ get_hover_information :: proc(document: ^Document, position: common.Position) ->
 			}
 		}
 
+		// The resolved Objc_Block type does not record which parameters are captures.
+		// Keep the original call so hover can count them and display them in brackets.
+		initializer: ^ast.Expr
+		if local, ok := get_local(ast_context, ident); ok {
+			initializer = local.initializer
+		}
+
 		if resolved, ok := resolve_type_identifier(&ast_context, ident); ok {
 			if position_context.enum_type != nil {
 				if hover, ok := get_hover_enum_field(&ast_context, resolved, ident.name); ok {
@@ -440,6 +531,10 @@ get_hover_information :: proc(document: ^Document, position: common.Position) ->
 				}
 			}
 			construct_ident_symbol_info(&resolved, ident.name, ast_context.document_package)
+			if content, ok := get_objc_block_hover_content(&ast_context, resolved, initializer); ok {
+				hover.contents = content
+				return hover, true, true
+			}
 
 			build_documentation(&ast_context, &resolved, false)
 			hover.contents = write_hover_content(&ast_context, resolved)

@@ -7,12 +7,15 @@ import "core:odin/tokenizer"
 import "core:path/filepath"
 
 import "src:common"
+import "src:spall"
 
 get_all_package_file_locations :: proc(
 	document: ^Document,
 	import_decl: ^ast.Import_Decl,
 	locations: ^[dynamic]common.Location,
 ) -> bool {
+	spall.trace(#procedure, document.fullpath)
+
 	path := ""
 
 	for imp in document.imports {
@@ -35,6 +38,19 @@ get_all_package_file_locations :: proc(
 }
 
 get_definition_location :: proc(document: ^Document, position: common.Position, config: ^common.Config) -> ([]common.Location, bool) {
+	if config.enable_compiler_semantics {
+		if location, ok := semantics_definition(document, position); ok {
+			locations := make([]common.Location, 1, context.temp_allocator)
+			locations[0] = location
+			return locations, true
+		}
+	}
+	return resolve_definition_location(document, position, config)
+}
+
+resolve_definition_location :: proc(document: ^Document, position: common.Position, config: ^common.Config) -> ([]common.Location, bool) {
+	spall.trace(#procedure, document.fullpath)
+
 	locations := make([dynamic]common.Location, context.temp_allocator)
 
 	location: common.Location
@@ -61,6 +77,15 @@ get_definition_location :: proc(document: ^Document, position: common.Position, 
 
 	get_globals(document.ast, &ast_context)
 	get_locals(&ast_context, &position_context)
+
+	if position_context.label != nil && position_in_node(position_context.label, position_context.position) {
+		if symbol, ok := resolve_label(&ast_context, position_context.label.name); ok {
+			location.range = symbol.range
+			location.uri = document.uri.uri
+			append(&locations, location)
+			return locations[:], true
+		}
+	}
 
 	if position_context.import_stmt != nil {
 		if get_all_package_file_locations(document, position_context.import_stmt, &locations) {
@@ -172,6 +197,8 @@ try_resolve_proc_group_overload :: proc(
 	symbol: Symbol,
 	selector_expr: ^ast.Node = nil,
 ) -> Symbol {
+	spall.trace(#procedure, ast_context.fullpath)
+
 	if position_context.call == nil {
 		return symbol
 	}

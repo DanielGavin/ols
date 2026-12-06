@@ -16,6 +16,7 @@ import "core:strings"
 import "core:time"
 
 import "src:common"
+import "src:spall"
 
 platform_os: map[string]struct{} = {
 	"windows" = {},
@@ -120,16 +121,29 @@ skip_file :: proc(filename: string) -> bool {
 
 // Finds all packages under the provided path by walking the file system
 // and appends them to the provided dynamic array
-append_packages :: proc(path: string, pkgs: ^[dynamic]string, skip: map[string]struct{}, allocator := context.temp_allocator) {
+append_packages :: proc(
+	path: string,
+	pkgs: ^[dynamic]string,
+	skip: map[string]struct{},
+	allocator := context.temp_allocator,
+	skip_hidden := false,
+) {
+	if path in skip {
+		return
+	}
+
 	w := os.walker_create(path)
 	defer os.walker_destroy(&w)
 	for info in os.walker_walk(&w) {
-		if info.type != .Directory && filepath.ext(info.name) == ".odin" {
-			dir := filepath.dir(info.fullpath)
-			if dir in skip {
+		if info.type == .Directory {
+			if info.fullpath in skip || (skip_hidden && strings.has_prefix(info.name, ".")) {
 				os.walker_skip_dir(&w)
-				continue
 			}
+			continue
+		}
+
+		if filepath.ext(info.name) == ".odin" {
+			dir := filepath.dir(info.fullpath)
 			if !slice.contains(pkgs[:], dir) {
 				append(pkgs, strings.clone(dir, allocator))
 			}
@@ -170,10 +184,14 @@ should_collect_file :: proc(file_tags: parser.File_Tags) -> bool {
 }
 
 try_build_package :: proc(pkg_name: string) {
+	spall.trace(#procedure, pkg_name)
+
 	if pkg, ok := build_cache.loaded_pkgs[pkg_name]; ok {
 		return
 	}
 	defer clear_index_cache()
+
+	spall.trace(#procedure, pkg_name)
 
 	matches, err := filepath.glob(fmt.tprintf("%v/*.odin", pkg_name), context.temp_allocator)
 
@@ -183,7 +201,7 @@ try_build_package :: proc(pkg_name: string) {
 	}
 
 	arena: runtime.Arena
-	result := runtime.arena_init(&arena, mem.Megabyte * 40, runtime.default_allocator())
+	result := runtime.arena_init(&arena, mem.Megabyte * 40, context.allocator)
 	defer runtime.arena_destroy(&arena)
 
 	{
@@ -210,10 +228,11 @@ try_build_package :: proc(pkg_name: string) {
 			}
 
 			dir := filepath.base(filepath.dir(fullpath))
+			uri := common.create_uri(fullpath, context.allocator)
 
 			pkg := new(ast.Package)
 			pkg.kind = .Normal
-			pkg.fullpath = fullpath
+			pkg.fullpath = uri.path
 			pkg.name = dir
 
 			if dir == "runtime" || strings.contains(fullpath, "base/runtime") {
@@ -221,12 +240,12 @@ try_build_package :: proc(pkg_name: string) {
 			}
 
 			file := ast.File {
-				fullpath = fullpath,
+				fullpath = uri.path,
 				src      = string(data),
 				pkg      = pkg,
 			}
 
-			ok := parser.parse_file(&p, &file)
+			ok := parse_file(&p, &file)
 
 			if !ok {
 				if !is_ols_builtin_file(fullpath) {
@@ -234,8 +253,6 @@ try_build_package :: proc(pkg_name: string) {
 				}
 				continue
 			}
-
-			uri := common.create_uri(fullpath, context.allocator)
 
 			collect_symbols(&indexer.index.collection, file, uri.uri)
 
@@ -248,7 +265,6 @@ try_build_package :: proc(pkg_name: string) {
 	}
 }
 
-
 remove_index_file :: proc(uri: common.Uri) -> common.Error {
 	ok: bool
 	defer clear_index_cache()
@@ -260,6 +276,7 @@ remove_index_file :: proc(uri: common.Uri) -> common.Error {
 	}
 
 	corrected_uri := common.create_uri(fullpath, context.temp_allocator)
+	invalidate_document_symbol_caches()
 
 	for k, &v in indexer.index.collection.packages {
 		for k2, v2 in v.symbols {
@@ -277,8 +294,6 @@ remove_index_file :: proc(uri: common.Uri) -> common.Error {
 				}
 			}
 		}
-		delete_key(&v.doc, corrected_uri.uri)
-		delete_key(&v.comment, corrected_uri.uri)
 	}
 
 	return .None
@@ -287,6 +302,8 @@ remove_index_file :: proc(uri: common.Uri) -> common.Error {
 index_file :: proc(uri: common.Uri, text: string) -> common.Error {
 	ok: bool
 	defer clear_index_cache()
+
+	spall.trace(#procedure, uri.path)
 
 	fullpath := uri.path
 
@@ -305,7 +322,7 @@ index_file :: proc(uri: common.Uri, text: string) -> common.Error {
 
 	dir := filepath.base(filepath.dir(fullpath))
 
-	pkg := new(ast.Package)
+	pkg := new(ast.Package, context.temp_allocator)
 	pkg.kind = .Normal
 	pkg.fullpath = fullpath
 	pkg.name = dir
@@ -320,21 +337,15 @@ index_file :: proc(uri: common.Uri, text: string) -> common.Error {
 		pkg      = pkg,
 	}
 
-	{
-		allocator := context.allocator
-		context.allocator = context.temp_allocator
-		defer context.allocator = allocator
-
-		ok = parser.parse_file(&p, &file)
-
-		if !ok {
-			if !is_ols_builtin_file(fullpath) {
-				log.errorf("error in parse file for indexing %v", fullpath)
-			}
+	if !parse_file(&p, &file, context.temp_allocator) || file.syntax_error_count > 0 {
+		if !is_ols_builtin_file(fullpath) {
+			log.errorf("error in parse file for indexing %v", fullpath)
 		}
+		return .None
 	}
 
 	corrected_uri := common.create_uri(fullpath, context.temp_allocator)
+	invalidate_document_symbol_caches()
 
 	for k, &v in indexer.index.collection.packages {
 		for k2, v2 in v.symbols {
@@ -363,15 +374,23 @@ index_file :: proc(uri: common.Uri, text: string) -> common.Error {
 
 
 setup_index :: proc(builtin_path: string) {
-	build_cache.loaded_pkgs = make(map[string]PackageCacheInfo, 50, context.allocator)
-	symbol_collection := make_symbol_collection(context.allocator, &common.config)
+	build_cache.loaded_pkgs = make(map[string]PackageCacheInfo, 50)
+	symbol_collection := make_symbol_collection(&common.config)
 	indexer.index = make_memory_index(symbol_collection)
 
 	try_build_package(builtin_path)
 }
 
 free_index :: proc() {
+	spall.trace(#procedure)
+
+	for k in build_cache.loaded_pkgs {
+		delete(k, indexer.index.collection.allocator)
+	}
+	delete(build_cache.loaded_pkgs)
 	delete_symbol_collection(indexer.index.collection)
+	memory_index_clear_cache(&indexer.index)
+	build_cache.pkg_aliases = {}
 }
 
 log_error_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {

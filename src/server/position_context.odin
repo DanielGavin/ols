@@ -34,12 +34,15 @@ DocumentPositionContext :: struct {
 	tag:                    ^ast.Node,
 	field:                  ^ast.Expr, //used for completion
 	call:                   ^ast.Expr, //used for signature help
+	calls:                  [dynamic]^ast.Call_Expr, // Lists enclosing calls from outermost to innermost so the Objc_Block action can find the expected callback type.
+	selector_calls:         [dynamic]^ast.Selector_Call_Expr, // Keeps each '->' receiver so the Objc_Block action can look up the method's parameter types.
 	call_arg:               ^ast.Expr, //used for completion
 	returns:                ^ast.Return_Stmt, //used for completion
 	comp_lit:               ^ast.Comp_Lit, //used for completion
 	parent_comp_lit:        ^ast.Comp_Lit, //used for completion
 	basic_lit:              ^ast.Basic_Lit,
 	struct_type:            ^ast.Struct_Type,
+	struct_field:           ^ast.Field, //used for completion, contains the field being declared in a struct
 	union_type:             ^ast.Union_Type,
 	bitset_type:            ^ast.Bit_Set_Type,
 	enum_type:              ^ast.Enum_Type,
@@ -122,6 +125,8 @@ get_document_position_context :: proc(
 	position_context.line = position.line
 
 	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)
+	position_context.calls = make([dynamic]^ast.Call_Expr, context.temp_allocator)
+	position_context.selector_calls = make([dynamic]^ast.Selector_Call_Expr, context.temp_allocator)
 
 	absolute_position, ok := common.get_absolute_position(position, document.text)
 
@@ -551,8 +556,33 @@ get_document_position_dynamic_array :: proc(array: $A/[dynamic]^$T, position_con
 	}
 }
 
-position_in_node :: proc(node: ^ast.Node, position: common.AbsolutePosition) -> bool {
+position_in_node :: proc(node: $T/^ast.Node, position: common.AbsolutePosition) -> bool {
 	return node != nil && node.pos.offset <= position && position <= node.end.offset
+}
+
+position_in_node_or_label :: proc(node: $T/^ast.Node, position: common.AbsolutePosition) -> bool {
+	if position_in_node(node, position) {
+		return true
+	}
+
+	#partial switch n in node.derived {
+	case ^ast.Block_Stmt:
+		return position_in_node(n.label, position)
+	case ^ast.If_Stmt:
+		return position_in_node(n.label, position)
+	case ^ast.For_Stmt:
+		return position_in_node(n.label, position)
+	case ^ast.Range_Stmt:
+		return position_in_node(n.label, position)
+	case ^ast.Unroll_Range_Stmt:
+		return position_in_node(n.label, position)
+	case ^ast.Switch_Stmt:
+		return position_in_node(n.label, position)
+	case ^ast.Type_Switch_Stmt:
+		return position_in_node(n.label, position)
+	}
+
+	return false
 }
 
 position_in_exprs :: proc(nodes: []^ast.Expr, position: common.AbsolutePosition) -> bool {
@@ -580,7 +610,7 @@ get_document_position_node :: proc(node: ^ast.Node, position_context: ^DocumentP
 		return
 	}
 
-	if !position_in_node(node, position_context.position) {
+	if !position_in_node_or_label(node, position_context.position) {
 		return
 	}
 
@@ -646,6 +676,7 @@ get_document_position_node :: proc(node: ^ast.Node, position_context: ^DocumentP
 	case ^ast.Paren_Expr:
 		get_document_position(n.expr, position_context)
 	case ^ast.Call_Expr:
+		append(&position_context.calls, n)
 		position_context.call = n
 		get_document_position(n.expr, position_context)
 		for arg in n.args {
@@ -653,8 +684,16 @@ get_document_position_node :: proc(node: ^ast.Node, position_context: ^DocumentP
 				position_context.call_arg = arg
 			}
 		}
+
+		old_parent := position_context.parent_comp_lit
+		position_context.parent_comp_lit = nil
 		get_document_position(n.args, position_context)
+
+		if position_context.parent_comp_lit == nil {
+			position_context.parent_comp_lit = old_parent
+		}
 	case ^ast.Selector_Call_Expr:
+		append(&position_context.selector_calls, n)
 		position_context.selector = n.expr
 		position_context.field = n.call
 		position_context.selector_expr = node
@@ -674,7 +713,11 @@ get_document_position_node :: proc(node: ^ast.Node, position_context: ^DocumentP
 			   position_context.hint == .Hover ||
 			   position_context.hint == .TypeDefinition ||
 			   position_context.hint == .Completion) &&
-		   n.field != nil {
+		   n.field != nil &&
+		   !(position_context.hint == .Completion &&
+				   position_in_node(n.expr, position_context.position) &&
+				   position_context.position < n.expr.end.offset) {
+			// When completing inside the receiver, i.e. foo(a{*}).bar, the selector is not the one being completed
 			position_context.selector = n.expr
 			position_context.field = n.field
 			position_context.selector_expr = node
@@ -751,6 +794,12 @@ get_document_position_node :: proc(node: ^ast.Node, position_context: ^DocumentP
 		get_document_position(n.cond, position_context)
 		get_document_position(n.post, position_context)
 		get_document_position(n.body, position_context)
+	case ^ast.Unroll_Range_Stmt:
+		get_document_position_label(n.label, position_context)
+		get_document_position(n.val0, position_context)
+		get_document_position(n.val1, position_context)
+		get_document_position(n.expr, position_context)
+		get_document_position(n.body, position_context)
 	case ^ast.Range_Stmt:
 		get_document_position_label(n.label, position_context)
 		get_document_position(n.init, position_context)
@@ -811,6 +860,7 @@ get_document_position_node :: proc(node: ^ast.Node, position_context: ^DocumentP
 	case ^ast.Attribute:
 		get_document_position(n.elems, position_context)
 	case ^ast.Field:
+		position_context.struct_field = n
 		get_document_position(n.names, position_context)
 		get_document_position(n.type, position_context)
 		get_document_position(n.default_value, position_context)

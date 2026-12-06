@@ -7,6 +7,7 @@ import path "core:path/slashpath"
 import "core:strings"
 
 import "src:common"
+import "src:spall"
 
 SymbolCollection :: struct {
 	allocator:      mem.Allocator,
@@ -18,12 +19,15 @@ SymbolCollection :: struct {
 ObjcFunction :: struct {
 	physical_name: string,
 	logical_name:  string,
+	fullpath:      string,
 }
 
 ObjcStruct :: struct {
-	functions: [dynamic]ObjcFunction,
-	pkg:       string,
-	ranges:    [dynamic]common.Range,
+	functions:  [dynamic]ObjcFunction,
+	pkg:        string,
+	ranges:     [dynamic]common.Range,
+	ivar:       ^ast.Expr,
+	superclass: ^ast.Expr,
 }
 
 Method :: struct {
@@ -63,7 +67,7 @@ get_index_unique_string_collection_raw :: proc(
 	return unique_strings[s]
 }
 
-make_symbol_collection :: proc(allocator := context.allocator, config: ^common.Config) -> SymbolCollection {
+make_symbol_collection :: proc(config: ^common.Config, allocator := context.allocator) -> SymbolCollection {
 	return SymbolCollection {
 		allocator = allocator,
 		config = config,
@@ -73,7 +77,58 @@ make_symbol_collection :: proc(allocator := context.allocator, config: ^common.C
 }
 
 delete_symbol_collection :: proc(collection: SymbolCollection) {
-	free_all(collection.allocator)
+	spall.trace(#procedure)
+
+	for pkg_name in collection.packages {
+		pkg := collection.packages[pkg_name]
+		delete_symbol_package(pkg, allocator=collection.allocator)
+	}
+	delete(collection.packages)
+
+	for k, _ in collection.unique_strings {
+		delete(k, collection.allocator)
+	}
+	delete(collection.unique_strings)
+}
+
+delete_symbol_package :: proc (pkg: SymbolPackage, allocator := context.allocator) {
+	spall.trace(#procedure)
+
+	// Symbol keys are interned (owned by unique_strings), free only values here
+
+	for _, symbol in pkg.symbols {
+		free_symbol(symbol, allocator)
+	}
+	delete(pkg.symbols)
+
+	for _, vec in pkg.methods {
+		delete(vec)
+	}
+	delete(pkg.methods)
+
+	for _, objc_struct in pkg.objc_structs {
+		for fn in objc_struct.functions {
+			delete(fn.fullpath, allocator)
+		}
+		delete(objc_struct.functions)
+		delete(objc_struct.ranges)
+		free_ast(objc_struct.ivar, allocator)
+		free_ast(objc_struct.superclass, allocator)
+	}
+	delete(pkg.objc_structs)
+
+	for _, v in pkg.doc {
+		delete(v, allocator)
+	}
+	delete(pkg.doc)
+
+	for _, v in pkg.comment {
+		delete(v, allocator)
+	}
+	delete(pkg.comment)
+
+	delete(pkg.imports)
+	delete(pkg.proc_group_members)
 }
 
 collect_procedure_fields :: proc(
@@ -86,6 +141,8 @@ collect_procedure_fields :: proc(
 	inlining: ast.Proc_Inlining,
 	where_clauses: []^ast.Expr,
 ) -> SymbolProcedureValue {
+	spall.trace(#procedure)
+
 	returns := make([dynamic]^ast.Field, 0, collection.allocator)
 	args := make([dynamic]^ast.Field, 0, collection.allocator)
 	attrs := make([dynamic]^ast.Attribute, 0, collection.allocator)
@@ -138,8 +195,9 @@ collect_struct_fields :: proc(
 	package_map: map[string]string,
 	file: ast.File,
 ) -> SymbolStructValue {
+	spall.trace(#procedure)
+
 	b := symbol_struct_value_builder_make(collection.allocator)
-	construct_struct_field_docs(file, struct_type, collection.allocator)
 
 	for field in struct_type.fields.list {
 		for n in field.names {
@@ -169,6 +227,9 @@ collect_struct_fields :: proc(
 	b.align = clone_expr(struct_type.align, collection.allocator, &collection.unique_strings)
 	b.max_field_align = clone_expr(struct_type.max_field_align, collection.allocator, &collection.unique_strings)
 	b.min_field_align = clone_expr(struct_type.min_field_align, collection.allocator, &collection.unique_strings)
+	replace_package_alias(b.align, package_map, collection)
+	replace_package_alias(b.max_field_align, package_map, collection)
+	replace_package_alias(b.min_field_align, package_map, collection)
 	if struct_type.is_all_or_none {
 		b.tags |= {.Is_All_Or_None}
 	}
@@ -186,6 +247,7 @@ collect_struct_fields :: proc(
 	}
 
 	b.poly = cast(^ast.Field_List)clone_type(struct_type.poly_params, collection.allocator, &collection.unique_strings)
+	replace_package_alias(b.poly, package_map, collection)
 	for clause in struct_type.where_clauses {
 		append(&b.where_clauses, clone_expr(clause, collection.allocator, &collection.unique_strings))
 	}
@@ -200,7 +262,8 @@ collect_bit_field_fields :: proc(
 	package_map: map[string]string,
 	file: ast.File,
 ) -> SymbolBitFieldValue {
-	construct_bit_field_field_docs(file, bit_field_type, collection.allocator)
+	spall.trace(#procedure)
+
 	names := make([dynamic]string, 0, len(bit_field_type.fields), collection.allocator)
 	types := make([dynamic]^ast.Expr, 0, len(bit_field_type.fields), collection.allocator)
 	ranges := make([dynamic]common.Range, 0, len(bit_field_type.fields), collection.allocator)
@@ -219,12 +282,17 @@ collect_bit_field_fields :: proc(
 			append(&ranges, common.get_token_range(ident, file.src))
 			append(&docs, clone_comment_group(field.docs, collection.allocator, &collection.unique_strings))
 			append(&comments, clone_comment_group(field.comments, collection.allocator, &collection.unique_strings))
-			append(&bit_sizes, clone_type(field.bit_size, collection.allocator, &collection.unique_strings))
+			bit_size := clone_type(field.bit_size, collection.allocator, &collection.unique_strings)
+			replace_package_alias(bit_size, package_map, collection)
+			append(&bit_sizes, bit_size)
 		}
 	}
 
+	backing_type := clone_type(bit_field_type.backing_type, collection.allocator, &collection.unique_strings)
+	replace_package_alias(backing_type, package_map, collection)
+
 	value := SymbolBitFieldValue {
-		backing_type = clone_type(bit_field_type.backing_type, collection.allocator, &collection.unique_strings),
+		backing_type = backing_type,
 		names        = names[:],
 		types        = types[:],
 		ranges       = ranges[:],
@@ -241,7 +309,10 @@ collect_enum_fields :: proc(
 	enum_type: ast.Enum_Type,
 	package_map: map[string]string,
 	file: ast.File,
+	uri: string,
 ) -> SymbolEnumValue {
+	spall.trace(#procedure)
+
 	names := make([dynamic]string, 0, collection.allocator)
 	ranges := make([dynamic]common.Range, 0, collection.allocator)
 	values := make([dynamic]^ast.Expr, 0, collection.allocator)
@@ -250,8 +321,13 @@ collect_enum_fields :: proc(
 		name, range, value := get_enum_field_name_range_value(n, file.src)
 		append(&names, strings.clone(name, collection.allocator))
 		append(&ranges, range)
-		append(&values, clone_type(value, collection.allocator, &collection.unique_strings))
+		cloned_value := clone_type(value, collection.allocator, &collection.unique_strings)
+		replace_package_alias(cloned_value, package_map, collection)
+		append(&values, cloned_value)
 	}
+
+	base_type := clone_type(enum_type.base_type, collection.allocator, &collection.unique_strings)
+	replace_package_alias(base_type, package_map, collection)
 
 	temp_docs, temp_comments := get_field_docs_and_comments(file, enum_type.fields, context.temp_allocator)
 	docs := clone_dynamic_array(temp_docs, collection.allocator, &collection.unique_strings)
@@ -260,8 +336,9 @@ collect_enum_fields :: proc(
 	value := SymbolEnumValue {
 		names     = names[:],
 		ranges    = ranges[:],
+		uri       = uri,
 		values    = values[:],
-		base_type = clone_type(enum_type.base_type, collection.allocator, &collection.unique_strings),
+		base_type = base_type,
 		comments  = comments[:],
 		docs      = docs[:],
 	}
@@ -275,6 +352,8 @@ collect_union_fields :: proc(
 	package_map: map[string]string,
 	file: ast.File,
 ) -> SymbolUnionValue {
+	spall.trace(#procedure)
+
 	types := make([dynamic]^ast.Expr, 0, collection.allocator)
 
 	for variant in union_type.variants {
@@ -296,6 +375,8 @@ collect_union_fields :: proc(
 		align         = clone_type(union_type.align, collection.allocator, &collection.unique_strings),
 		where_clauses = clone_array(union_type.where_clauses, collection.allocator, &collection.unique_strings),
 	}
+	replace_package_alias(value.align, package_map, collection)
+	replace_package_alias(value.poly, package_map, collection)
 
 	return value
 }
@@ -305,6 +386,8 @@ collect_bitset_field :: proc(
 	bitset_type: ast.Bit_Set_Type,
 	package_map: map[string]string,
 ) -> SymbolBitSetValue {
+	spall.trace(#procedure)
+
 	expr := clone_type(bitset_type.elem, collection.allocator, &collection.unique_strings)
 	underlying := clone_type(bitset_type.underlying, collection.allocator, &collection.unique_strings)
 	replace_package_alias(expr, package_map, collection)
@@ -318,6 +401,8 @@ collect_slice :: proc(
 	array: ast.Array_Type,
 	package_map: map[string]string,
 ) -> SymbolSliceValue {
+	spall.trace(#procedure)
+
 	elem := clone_type(array.elem, collection.allocator, &collection.unique_strings)
 
 	replace_package_alias(elem, package_map, collection)
@@ -330,6 +415,8 @@ collect_array :: proc(
 	array: ast.Array_Type,
 	package_map: map[string]string,
 ) -> SymbolFixedArrayValue {
+	spall.trace(#procedure)
+
 	elem := clone_type(array.elem, collection.allocator, &collection.unique_strings)
 	len := clone_type(array.len, collection.allocator, &collection.unique_strings)
 
@@ -340,6 +427,8 @@ collect_array :: proc(
 }
 
 collect_map :: proc(collection: ^SymbolCollection, m: ast.Map_Type, package_map: map[string]string) -> SymbolMapValue {
+	spall.trace(#procedure)
+
 	key := clone_type(m.key, collection.allocator, &collection.unique_strings)
 	value := clone_type(m.value, collection.allocator, &collection.unique_strings)
 
@@ -354,6 +443,8 @@ collect_dynamic_array :: proc(
 	array: ast.Dynamic_Array_Type,
 	package_map: map[string]string,
 ) -> SymbolDynamicArrayValue {
+	spall.trace(#procedure)
+
 	elem := clone_type(array.elem, collection.allocator, &collection.unique_strings)
 
 	replace_package_alias(elem, package_map, collection)
@@ -366,6 +457,8 @@ collect_fixed_cap_dynamic_array :: proc(
 	array: ast.Fixed_Capacity_Dynamic_Array_Type,
 	package_map: map[string]string,
 ) -> SymbolDynamicArrayValue {
+	spall.trace(#procedure)
+
 	elem := clone_type(array.elem, collection.allocator, &collection.unique_strings)
 	cap := clone_type(array.capacity, collection.allocator, &collection.unique_strings)
 
@@ -380,6 +473,8 @@ collect_matrix :: proc(
 	mat: ast.Matrix_Type,
 	package_map: map[string]string,
 ) -> SymbolMatrixValue {
+	spall.trace(#procedure)
+
 	elem := clone_type(mat.elem, collection.allocator, &collection.unique_strings)
 
 	y := clone_type(mat.column_count, collection.allocator, &collection.unique_strings)
@@ -398,6 +493,8 @@ collect_multi_pointer :: proc(
 	array: ast.Multi_Pointer_Type,
 	package_map: map[string]string,
 ) -> SymbolMultiPointerValue {
+	spall.trace(#procedure)
+
 	elem := clone_type(array.elem, collection.allocator, &collection.unique_strings)
 
 	replace_package_alias(elem, package_map, collection)
@@ -412,6 +509,8 @@ collect_generic :: proc(
 	package_map: map[string]string,
 	uri: string,
 ) -> SymbolGenericValue {
+	spall.trace(#procedure)
+
 	//Bit hacky right now, but it's hopefully a temporary solution.
 	//In the c package code it uses a documentation package(builtin).
 	if selector, ok := expr.derived.(^ast.Selector_Expr); ok {
@@ -444,6 +543,8 @@ add_comp_lit_fields :: proc(
 	package_map: map[string]string,
 	file: ast.File,
 ) {
+	spall.trace(#procedure)
+
 	names := make([dynamic]string, 0, len(comp_lit_type.elems), collection.allocator)
 	ranges := make([dynamic]common.Range, 0, len(comp_lit_type.elems), collection.allocator)
 	for elem in comp_lit_type.elems {
@@ -465,6 +566,8 @@ add_comp_lit_fields :: proc(
 	when the proc group should be shown instead.
 */
 record_proc_group_members :: proc(collection: ^SymbolCollection, group: ^ast.Proc_Group, pkg_name: string) {
+	spall.trace(#procedure)
+
 	pkg := get_or_create_package(collection, pkg_name)
 
 	for arg in group.args {
@@ -546,6 +649,8 @@ collect_alias_method :: proc(collection: ^SymbolCollection, symbol: Symbol, visi
 	Collects a procedure as a fake method if it's not part of a proc group.
 */
 collect_method :: proc(collection: ^SymbolCollection, symbol: Symbol) {
+	spall.trace(#procedure)
+
 	pkg := &collection.packages[symbol.pkg]
 
 	if symbol.name in pkg.proc_group_members {
@@ -573,6 +678,8 @@ collect_method :: proc(collection: ^SymbolCollection, symbol: Symbol) {
 	across all its members.
 */
 collect_proc_group_method :: proc(collection: ^SymbolCollection, symbol: Symbol) {
+	spall.trace(#procedure)
+
 	pkg := &collection.packages[symbol.pkg]
 
 	group_value, ok := symbol.value.(SymbolProcedureGroupValue)
@@ -679,26 +786,42 @@ add_symbol_to_method :: proc(collection: ^SymbolCollection, pkg: ^SymbolPackage,
 	append(symbols, symbol)
 }
 
-collect_objc :: proc(collection: ^SymbolCollection, attributes: []^ast.Attribute, symbol: Symbol) {
+get_or_create_objc_struct :: proc(
+	collection: ^SymbolCollection,
+	pkg: ^SymbolPackage,
+	name, pkg_name: string,
+) -> ^ObjcStruct {
+	objc_struct := &pkg.objc_structs[name]
+	if objc_struct == nil {
+		pkg.objc_structs[name] = {}
+		objc_struct = &pkg.objc_structs[name]
+		objc_struct.functions = make([dynamic]ObjcFunction, 0, 10, collection.allocator)
+		objc_struct.ranges = make([dynamic]common.Range, 0, 10, collection.allocator)
+		objc_struct.pkg = pkg_name
+	}
+	return objc_struct
+}
+
+collect_objc :: proc(
+	collection: ^SymbolCollection,
+	attributes: []^ast.Attribute,
+	symbol: Symbol,
+	package_map: map[string]string,
+) {
+	spall.trace(#procedure)
+
 	pkg := &collection.packages[symbol.pkg]
 
-	if value, ok := symbol.value.(SymbolProcedureValue); ok {
-		objc_name, found_objc_name := get_attribute_objc_name(attributes)
+	_, is_proc := symbol.value.(SymbolProcedureValue)
+	_, is_group := symbol.value.(SymbolProcedureGroupValue)
+	if is_proc || is_group {
+		objc_name, found_objc_name := get_attribute_objc_name(attributes, symbol.name)
 
 		if objc_type := get_attribute_objc_type(attributes); objc_type != nil && found_objc_name {
 
 			if struct_ident, ok := objc_type.derived.(^ast.Ident); ok {
 				struct_name := get_index_unique_string_collection(collection, struct_ident.name)
-
-				objc_struct := &pkg.objc_structs[struct_name]
-
-				if objc_struct == nil {
-					pkg.objc_structs[struct_name] = {}
-					objc_struct = &pkg.objc_structs[struct_name]
-					objc_struct.functions = make([dynamic]ObjcFunction, 0, 10, collection.allocator)
-					objc_struct.ranges = make([dynamic]common.Range, 0, 10, collection.allocator)
-					objc_struct.pkg = symbol.pkg
-				}
+				objc_struct := get_or_create_objc_struct(collection, pkg, struct_name, symbol.pkg)
 
 				append(&objc_struct.ranges, symbol.range)
 
@@ -707,14 +830,31 @@ collect_objc :: proc(collection: ^SymbolCollection, attributes: []^ast.Attribute
 					ObjcFunction {
 						logical_name = get_index_unique_string_collection(collection, objc_name),
 						physical_name = symbol.name,
+						// Cache the method's own file so inherited definitions do not use the receiver's file.
+						fullpath = common.uri_to_path(symbol.uri, collection.allocator),
 					},
 				)
 			}
+		}
+	} else if _, ok := symbol.value.(SymbolStructValue); ok {
+		objc_struct := get_or_create_objc_struct(collection, pkg, symbol.name, symbol.pkg)
+
+		// The index outlives this file's AST, so keep our own copies of these types.
+		// Replace import aliases with package paths so other files can resolve them.
+		if ivar := get_attribute_objc_ivar(attributes); ivar != nil {
+			objc_struct.ivar = clone_type(ivar, collection.allocator, &collection.unique_strings)
+			replace_package_alias(objc_struct.ivar, package_map, collection)
+		}
+		if superclass := get_attribute_objc_superclass(attributes); superclass != nil {
+			objc_struct.superclass = clone_type(superclass, collection.allocator, &collection.unique_strings)
+			replace_package_alias(objc_struct.superclass, package_map, collection)
 		}
 	}
 }
 
 collect_imports :: proc(collection: ^SymbolCollection, file: ast.File, directory: string) {
+	spall.trace(#procedure)
+
 	_pkg := get_index_unique_string(collection, directory)
 
 	if _pkg, ok := collection.packages[_pkg]; ok {
@@ -734,12 +874,12 @@ get_symbol_package_name :: proc(
 		return "$builtin"
 	}
 
-	if strings.contains(uri, "intrinsics.odin") {
-		intrinsics_path, _ := filepath.join(
-			elems = {common.config.collections["base"], "/intrinsics"},
-			allocator = context.temp_allocator,
-		)
-		intrinsics_path, _ = filepath.replace_separators(intrinsics_path, '/', context.temp_allocator)
+	intrinsics_path, _ := filepath.join(
+		elems = {common.config.collections["base"], "/intrinsics"},
+		allocator = context.temp_allocator,
+	)
+	intrinsics_path, _ = filepath.replace_separators(intrinsics_path, '/', context.temp_allocator)
+	if directory == intrinsics_path {
 		return get_index_unique_string(collection, intrinsics_path)
 	}
 
@@ -757,6 +897,9 @@ get_package_decl_doc_comment :: proc(file: ast.File, allocator := context.temp_a
 }
 
 collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: string) -> common.Error {
+
+	spall.trace(#procedure, file.fullpath)
+
 	forward, _ := filepath.replace_separators(file.fullpath, '/', context.temp_allocator)
 	directory := path.dir(forward, context.temp_allocator)
 	package_map := get_package_mapping(file, collection.config, directory)
@@ -765,10 +908,14 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 	file_pkg_name := get_symbol_package_name(collection, directory, uri)
 	file_pkg := get_or_create_package(collection, file_pkg_name)
 	doc, comment := get_package_decl_doc_comment(file, collection.allocator)
-	
-	u := strings.clone(uri, collection.allocator)
-	file_pkg.doc[u] = doc
-	file_pkg.comment[u] = comment
+
+	uri_key := get_index_unique_string(collection, uri)
+
+	delete(file_pkg.doc[uri_key], collection.allocator)
+	file_pkg.doc[uri_key] = doc
+
+	delete(file_pkg.comment[uri_key], collection.allocator)
+	file_pkg.comment[uri_key] = comment
 
 	for expr in exprs {
 		symbol: Symbol
@@ -793,6 +940,8 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 				is_distinct = true
 			}
 		}
+
+		spall.trace(#procedure + " expr", name)
 
 		// Compute pkg early so it's available inside the switch
 		symbol.pkg = get_symbol_package_name(collection, directory, uri, expr.builtin)
@@ -819,7 +968,7 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 				)
 			}
 
-			if _, is_objc := get_attribute_objc_name(expr.attributes); is_objc {
+			if _, is_objc := get_attribute_objc_name(expr.attributes, expr.name); is_objc {
 				symbol.flags |= {.ObjC}
 				if get_attribute_objc_is_class_method(expr.attributes) {
 					symbol.flags |= {.ObjCIsClassMethod}
@@ -841,8 +990,14 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 		case ^ast.Proc_Group:
 			token = v^
 			token_type = .Function
-			symbol.value = SymbolProcedureGroupValue {
-				group = clone_type(col_expr, collection.allocator, &collection.unique_strings),
+			group := clone_type(col_expr, collection.allocator, &collection.unique_strings)
+			replace_package_alias(group, package_map, collection)
+			symbol.value = SymbolProcedureGroupValue{group = group}
+			if _, is_objc := get_attribute_objc_name(expr.attributes, expr.name); is_objc {
+				symbol.flags |= {.ObjC}
+				if get_attribute_objc_is_class_method(expr.attributes) {
+					symbol.flags |= {.ObjCIsClassMethod}
+				}
 			}
 			// Record proc group members for fake methods feature
 			if collection.config != nil && collection.config.enable_fake_method {
@@ -863,7 +1018,7 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 		case ^ast.Enum_Type:
 			token = v^
 			token_type = .Enum
-			symbol.value = collect_enum_fields(collection, v^, package_map, file)
+			symbol.value = collect_enum_fields(collection, v^, package_map, file, uri_key)
 			symbol.signature = "enum"
 		case ^ast.Union_Type:
 			token = v^
@@ -952,6 +1107,7 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 			token = expr.expr
 		}
 
+		spall.trace(#procedure + " common")
 
 		symbol.range = common.get_token_range(expr.name_expr, file.src)
 		symbol.name = get_index_unique_string(collection, name)
@@ -960,8 +1116,9 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 		symbol.uri = get_index_unique_string(collection, uri)
 		symbol.type_expr = clone_type(expr.type_expr, collection.allocator, &collection.unique_strings)
 		symbol.value_expr = clone_type(expr.value_expr, collection.allocator, &collection.unique_strings)
-		comment, _ := get_file_comment(file, symbol.range.start.line + 1)
-		symbol.comment = get_comment(comment, collection.allocator)
+		replace_package_alias(symbol.type_expr, package_map, collection)
+		replace_package_alias(symbol.value_expr, package_map, collection)
+		symbol.comment = get_comment(expr.comment, collection.allocator)
 
 		// symbol.pkg was already set earlier before the switch
 
@@ -996,7 +1153,7 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 		pkg := get_or_create_package(collection, symbol.pkg)
 
 		if .ObjC in symbol.flags {
-			collect_objc(collection, expr.attributes, symbol)
+			collect_objc(collection, expr.attributes, symbol, package_map)
 		}
 
 		if v, ok := pkg.symbols[symbol.name]; !ok || v.name == "" {
@@ -1024,6 +1181,8 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 */
 @(private = "file")
 collect_fake_methods :: proc(collection: ^SymbolCollection, exprs: []GlobalExpr, directory: string, uri: string) {
+	spall.trace(#procedure)
+
 	for expr in exprs {
 		// Determine the package name (same logic as in collect_symbols)
 		pkg_name := get_symbol_package_name(collection, directory, uri, expr.builtin)
@@ -1168,18 +1327,27 @@ replace_package_alias_node :: proc(node: ^ast.Node, package_map: map[string]stri
 	case ^ast.Paren_Expr:
 		replace_package_alias(n.expr, package_map, collection)
 	case ^ast.Selector_Expr:
-		if _, ok := n.expr.derived.(^ast.Ident); ok {
-			ident := n.expr.derived.(^ast.Ident)
-
-			if package_name, ok := package_map[ident.name]; ok {
-				ident.name = get_index_unique_string(collection, package_name)
-			}
-		} else {
-			replace_package_alias(n.expr, package_map, collection)
-			replace_package_alias(n.field, package_map, collection)
-		}
-	case ^ast.Implicit_Selector_Expr:
-		replace_package_alias(n.field, package_map, collection)
+		replace_package_alias(n.expr, package_map, collection)
+	case ^ast.Selector_Call_Expr:
+		replace_package_alias(n.expr, package_map, collection)
+		replace_package_alias(n.call, package_map, collection)
+	case ^ast.Type_Cast:
+		replace_package_alias(n.type, package_map, collection)
+		replace_package_alias(n.expr, package_map, collection)
+	case ^ast.Auto_Cast:
+		replace_package_alias(n.expr, package_map, collection)
+	case ^ast.Deref_Expr:
+		replace_package_alias(n.expr, package_map, collection)
+	case ^ast.Index_Expr:
+		replace_package_alias(n.expr, package_map, collection)
+		replace_package_alias(n.index, package_map, collection)
+	case ^ast.Matrix_Index_Expr:
+		replace_package_alias(n.expr, package_map, collection)
+		replace_package_alias(n.row_index, package_map, collection)
+		replace_package_alias(n.column_index, package_map, collection)
+	case ^ast.Type_Assertion:
+		replace_package_alias(n.expr, package_map, collection)
+		replace_package_alias(n.type, package_map, collection)
 	case ^ast.Slice_Expr:
 		replace_package_alias(n.expr, package_map, collection)
 		replace_package_alias(n.low, package_map, collection)
@@ -1198,18 +1366,31 @@ replace_package_alias_node :: proc(node: ^ast.Node, package_map: map[string]stri
 		replace_package_alias(n.elem, package_map, collection)
 	case ^ast.Dynamic_Array_Type:
 		replace_package_alias(n.elem, package_map, collection)
+	case ^ast.Fixed_Capacity_Dynamic_Array_Type:
+		replace_package_alias(n.elem, package_map, collection)
+		replace_package_alias(n.capacity, package_map, collection)
+	case ^ast.Matrix_Type:
+		replace_package_alias(n.elem, package_map, collection)
+		replace_package_alias(n.row_count, package_map, collection)
+		replace_package_alias(n.column_count, package_map, collection)
 	case ^ast.Struct_Type:
 		replace_package_alias(n.poly_params, package_map, collection)
 		replace_package_alias(n.align, package_map, collection)
 		replace_package_alias(n.fields, package_map, collection)
 	case ^ast.Field:
-		replace_package_alias(n.names, package_map, collection)
+		// NOTE: Field.names are declared names, not references,
+		//       so should not be replaced with package paths.
 		replace_package_alias(n.type, package_map, collection)
 		replace_package_alias(n.default_value, package_map, collection)
 	case ^ast.Field_List:
 		replace_package_alias(n.list, package_map, collection)
 	case ^ast.Field_Value:
-		replace_package_alias(n.field, package_map, collection)
+		if n.field != nil {
+			// Keep bare field names and named arguments as written.
+			if _, is_ident := n.field.derived.(^ast.Ident); !is_ident {
+				replace_package_alias(n.field, package_map, collection)
+			}
+		}
 		replace_package_alias(n.value, package_map, collection)
 	case ^ast.Union_Type:
 		replace_package_alias(n.poly_params, package_map, collection)
@@ -1229,8 +1410,20 @@ replace_package_alias_node :: proc(node: ^ast.Node, package_map: map[string]stri
 		replace_package_alias(n.args, package_map, collection)
 	case ^ast.Typeid_Type:
 		replace_package_alias(n.specialization, package_map, collection)
+	case ^ast.Ternary_If_Expr:
+		replace_package_alias(n.x, package_map, collection)
+		replace_package_alias(n.cond, package_map, collection)
+		replace_package_alias(n.y, package_map, collection)
+	case ^ast.Ternary_When_Expr:
+		replace_package_alias(n.x, package_map, collection)
+		replace_package_alias(n.cond, package_map, collection)
+		replace_package_alias(n.y, package_map, collection)
+	case ^ast.Or_Else_Expr:
+		replace_package_alias(n.x, package_map, collection)
+		replace_package_alias(n.y, package_map, collection)
+	case ^ast.Or_Return_Expr:
+		replace_package_alias(n.expr, package_map, collection)
 	case ^ast.Poly_Type:
-		replace_package_alias(n.type, package_map, collection)
 		replace_package_alias(n.specialization, package_map, collection)
 	case ^ast.Proc_Group:
 		replace_package_alias(n.args, package_map, collection)
@@ -1240,13 +1433,13 @@ replace_package_alias_node :: proc(node: ^ast.Node, package_map: map[string]stri
 	case ^ast.Helper_Type:
 		replace_package_alias(n.type, package_map, collection)
 	case ^ast.Proc_Lit:
+		replace_package_alias(n.type, package_map, collection)
 	case ^ast.Multi_Pointer_Type:
 		replace_package_alias(n.elem, package_map, collection)
 	case ^ast.Bit_Field_Type:
 		replace_package_alias(n.backing_type, package_map, collection)
 		replace_package_alias(n.fields, package_map, collection)
 	case ^ast.Bit_Field_Field:
-		replace_package_alias(n.name, package_map, collection)
 		replace_package_alias(n.type, package_map, collection)
 		replace_package_alias(n.bit_size, package_map, collection)
 	case:

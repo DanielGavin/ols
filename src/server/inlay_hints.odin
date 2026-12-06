@@ -5,20 +5,23 @@ import "core:fmt"
 import "core:odin/ast"
 
 import "src:common"
+import "src:spall"
 
 get_inlay_hints :: proc(
 	document: ^Document,
 	range: common.Range,
-	symbols: map[uintptr]SymbolAndNode,
+	symbols: SymbolAndNodeMap,
 	config: ^common.Config,
 ) -> (
 	[]InlayHint,
 	bool,
 ) {
+	spall.trace(#procedure, document.fullpath)
+
 	Visitor_Data :: struct {
 		document: ^Document,
 		range:    common.Range,
-		symbols:  map[uintptr]SymbolAndNode,
+		symbols:  SymbolAndNodeMap,
 		config:   ^common.Config,
 		hints:    [dynamic]InlayHint,
 		depth:    int,

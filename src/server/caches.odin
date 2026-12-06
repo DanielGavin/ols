@@ -2,52 +2,10 @@ package server
 
 import "src:common"
 
-import "core:mem/virtual"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:time"
-
-//Used in semantic tokens and inlay hints to handle the entire file being resolved.
-
-FileResolve :: struct {
-	symbols: map[uintptr]SymbolAndNode,
-}
-
-
-FileResolveCache :: struct {
-	files: map[string]FileResolve,
-}
-
-@(thread_local)
-file_resolve_cache: FileResolveCache
-
-resolve_entire_file_cached :: proc(document: ^Document) -> FileResolve {
-
-	file, cached := file_resolve_cache.files[document.uri.uri]
-
-	if !cached {
-		file = {
-			symbols = resolve_entire_file(document, .None, virtual.arena_allocator(document.allocator)),
-		}
-		file_resolve_cache.files[document.uri.uri] = file
-	}
-
-	return file
-}
-
-resolve_ranged_file_cached :: proc(document: ^Document, range: common.Range, allocator := context.allocator) -> FileResolve {
-
-	file, cached := file_resolve_cache.files[document.uri.uri]
-
-	if !cached {
-		file = {
-			symbols = resolve_ranged_file(document, range, allocator),
-		}
-	}
-
-	return file
-}
 
 BuildCache :: struct {
 	loaded_pkgs: map[string]PackageCacheInfo,
@@ -74,10 +32,16 @@ clear_all_package_aliases :: proc() {
 }
 
 //Go through all the collections to find all the possible packages that exists
-find_all_package_aliases :: proc() {
-	for k, v in common.config.collections {
+find_all_package_aliases :: proc(config: ^common.Config) {
+	for k, v in config.collections {
 		pkgs := make([dynamic]string, context.temp_allocator)
-		append_packages(v, &pkgs, {}, context.temp_allocator)
+		append_packages(
+			v,
+			&pkgs,
+			{},
+			context.temp_allocator,
+			skip_hidden = config.enable_auto_import_skip_hidden_paths,
+		)
 
 		for pkg in pkgs {
 			if pkg, err := filepath.rel(v, pkg, context.temp_allocator); err == .None {
@@ -92,4 +56,18 @@ find_all_package_aliases :: proc() {
 			}
 		}
 	}
+}
+
+refresh_package_aliases_if_hidden_paths_changed :: proc(
+	previous_value: bool,
+	config: ^common.Config,
+) -> bool {
+	if previous_value == config.enable_auto_import_skip_hidden_paths {
+		return false
+	}
+
+	clear_all_package_aliases()
+	find_all_package_aliases(config)
+
+	return true
 }

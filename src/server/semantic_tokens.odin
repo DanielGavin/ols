@@ -8,9 +8,11 @@ package server
 
 import "core:odin/ast"
 import "core:odin/tokenizer"
+import "core:sync"
 import "core:unicode/utf8"
 
 import "src:common"
+import "src:spall"
 
 SemanticTokenTypes :: enum u32 {
 	Namespace,
@@ -117,8 +119,9 @@ SemanticTokensResponseParams :: struct {
 SemanticTokenBuilder :: struct {
 	current_start: int,
 	tokens:        [dynamic]SemanticToken,
-	symbols:       map[uintptr]SymbolAndNode,
+	symbols:       SymbolAndNodeMap,
 	src:           string,
+	semantics:     ^Semantics_File,
 }
 
 semantic_tokens_to_response_params :: proc(tokens: []SemanticToken) -> SemanticTokensResponseParams {
@@ -128,8 +131,10 @@ semantic_tokens_to_response_params :: proc(tokens: []SemanticToken) -> SemanticT
 get_semantic_tokens :: proc(
 	document: ^Document,
 	range: common.Range,
-	symbols: map[uintptr]SymbolAndNode,
+	symbols: SymbolAndNodeMap,
 ) -> []SemanticToken {
+	spall.trace(#procedure, document.fullpath)
+
 	ast_context := make_ast_context(
 		document.ast,
 		document.imports,
@@ -143,6 +148,11 @@ get_semantic_tokens :: proc(
 		tokens  = make([dynamic]SemanticToken, 0, 2000, context.temp_allocator),
 		symbols = symbols,
 		src     = ast_context.file.src,
+	}
+
+	sync.mutex_guard(&semantics_store.mutex)
+	if common.config.enable_compiler_semantics {
+		builder.semantics = semantics_file_of(document)
 	}
 
 	margin := 20
@@ -233,6 +243,7 @@ visit_node :: proc(node: ^ast.Node, builder: ^SemanticTokenBuilder) {
 	case ^ast.Block_Stmt:
 		visit_nodes(n.stmts, builder)
 	case ^ast.Foreign_Block_Decl:
+		visit_nodes(n.attributes[:], builder)
 		visit_node(n.body, builder)
 	case ^ast.Expr_Stmt:
 		visit_node(n.expr, builder)
@@ -268,6 +279,11 @@ visit_node :: proc(node: ^ast.Node, builder: ^SemanticTokenBuilder) {
 		visit_node(n.init, builder)
 		visit_node(n.cond, builder)
 		visit_node(n.post, builder)
+		visit_node(n.body, builder)
+	case ^ast.Unroll_Range_Stmt:
+		visit_node(n.val0, builder)
+		visit_node(n.val1, builder)
+		visit_node(n.expr, builder)
 		visit_node(n.body, builder)
 	case ^ast.Switch_Stmt:
 		visit_node(n.init, builder)
@@ -321,8 +337,8 @@ visit_node :: proc(node: ^ast.Node, builder: ^SemanticTokenBuilder) {
 	case ^ast.Dynamic_Array_Type:
 		visit_node(n.elem, builder)
 	case ^ast.Fixed_Capacity_Dynamic_Array_Type:
-		visit_node(n.elem, builder)
 		visit_node(n.capacity, builder)
+		visit_node(n.elem, builder)
 	case ^ast.Multi_Pointer_Type:
 		visit_node(n.elem, builder)
 	case ^ast.Field_Value:
@@ -341,6 +357,8 @@ visit_node :: proc(node: ^ast.Node, builder: ^SemanticTokenBuilder) {
 	case ^ast.Implicit:
 	case ^ast.Slice_Expr:
 		visit_node(n.expr, builder)
+		visit_node(n.low, builder)
+		visit_node(n.high, builder)
 	case ^ast.Using_Stmt:
 		visit_nodes(n.list, builder)
 	case ^ast.Map_Type:
@@ -385,6 +403,7 @@ visit_node :: proc(node: ^ast.Node, builder: ^SemanticTokenBuilder) {
 		visit_proc_type(n, builder)
 	case ^ast.Proc_Lit:
 		visit_proc_type(n.type, builder)
+		visit_nodes(n.where_clauses, builder)
 		visit_node(n.body, builder)
 	case ^ast.Proc_Group:
 		visit_nodes(n.args, builder)
@@ -392,6 +411,20 @@ visit_node :: proc(node: ^ast.Node, builder: ^SemanticTokenBuilder) {
 		visit_bit_field_fields(n^, builder)
 	case ^ast.Helper_Type:
 		visit_node(n.type, builder)
+	case ^ast.Distinct_Type:
+		visit_node(n.type, builder)
+	case ^ast.Attribute:
+		for elem in n.elems {
+			// `@(private, disabled=FOO)`
+			//                       ^- only field values are symbols
+			#partial switch e in elem.derived {
+			case ^ast.Ident:
+				write_semantic_node(builder, e, .Property, {.ReadOnly})
+			case ^ast.Field_Value:
+				write_semantic_node(builder, e.field, .Property, {.ReadOnly})
+				visit_node(e.value, builder)
+			}
+		}
 	case:
 	}
 }
@@ -399,16 +432,15 @@ visit_node :: proc(node: ^ast.Node, builder: ^SemanticTokenBuilder) {
 visit_value_decl :: proc(value_decl: ast.Value_Decl, builder: ^SemanticTokenBuilder) {
 	modifiers: SemanticTokenModifiers = value_decl.is_mutable ? {} : {.ReadOnly}
 
+	visit_nodes(value_decl.attributes[:], builder)
+
 	for name in value_decl.names {
 		ident := name.derived.(^ast.Ident) or_continue
 		visit_ident(ident, ident, modifiers, builder)
 	}
 
 	visit_node(value_decl.type, builder)
-
-	for value in value_decl.values {
-		visit_node(value, builder)
-	}
+	visit_nodes(value_decl.values, builder)
 }
 
 visit_proc_type :: proc(node: ^ast.Proc_Type, builder: ^SemanticTokenBuilder) {
@@ -501,6 +533,9 @@ visit_bit_field_fields :: proc(node: ast.Bit_Field_Type, builder: ^SemanticToken
 }
 
 visit_import_decl :: proc(decl: ^ast.Import_Decl, builder: ^SemanticTokenBuilder) {
+
+	visit_nodes(decl.attributes[:], builder)
+
 	/*
 	hightlight the namespace in the import declaration
 
@@ -548,6 +583,11 @@ visit_ident :: proc(
 ) {
 	symbol_and_node, in_symbols := builder.symbols[cast(uintptr)symbol_ptr]
 	if !in_symbols {
+		if builder.semantics != nil {
+			if type, semantic_modifiers, ok := semantics_token(builder.semantics, ident.pos.offset); ok {
+				write_semantic_node(builder, ident, type, modifiers + semantic_modifiers)
+			}
+		}
 		return
 	}
 	symbol := symbol_and_node.symbol
@@ -568,22 +608,8 @@ visit_ident :: proc(
 	}
 
 	if .Variable in symbol.flags {
-		// Currently we mark all Call_Exprs as variables, we check here to see if it
-		// was actually a type alias. See `is_variable_declaration`
-		is_alias := false
-		if symbol.value_expr != nil {
-			if _, ok := symbol.value_expr.derived.(^ast.Call_Expr); ok {
-				#partial switch symbol.type {
-				case .Struct, .Union:
-					is_alias = true
-				}
-			}
-		}
-
-		if !is_alias {
-			write_semantic_node(builder, ident, .Variable, modifiers)
-			return
-		}
+		write_semantic_node(builder, ident, .Variable, modifiers)
+		return
 	}
 
 	/* variable idents */
@@ -626,7 +652,7 @@ visit_ident :: proc(
 			write_semantic_node(builder, ident, .Type, modifiers)
 		case SymbolUntypedValue:
 		// handled by static syntax highlighting
-		case SymbolGenericValue, SymbolProcedureGroupValue, SymbolAggregateValue:
+		case SymbolGenericValue, SymbolProcedureGroupValue, SymbolAggregateValue, SymbolLabelValue:
 		// unused
 		case:
 		}

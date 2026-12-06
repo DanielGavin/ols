@@ -5,6 +5,18 @@ import "core:testing"
 import test "src:testing"
 
 @(test)
+semantic_tokens_cancel_stale_resolution :: proc(t: ^testing.T) {
+	src := test.Source {
+		main =
+`package test
+Value :: 42
+`,
+	}
+
+	test.expect_file_resolution_cancelled(t, &src)
+}
+
+@(test)
 semantic_tokens :: proc(t: ^testing.T) {
 	src := test.Source {
 		main =
@@ -197,7 +209,8 @@ semantic_tokens_poly_proc :: proc(t: ^testing.T) {
 		{1, 2,  3, .Function,      {.ReadOnly}}, // [0]  foo
 		{0, 12, 1, .Parameter,     {}},          // [1]  a
 		{0, 4,  1, .TypeParameter, {}},          // [2]  A
-		{1, 10, 1, .Parameter,     {}},          // [3]  a
+		{0, 6,  1, .TypeParameter, {.ReadOnly}}, // [3]  A
+		{1, 10, 1, .Parameter,     {}},          // [4]  a
 	})
 }
 
@@ -359,6 +372,7 @@ semantic_tokens_imported_symbols :: proc(t: ^testing.T) {
 			_ = my_package.MY_CONST
 			_ = my_package.my_var
 			my_package.my_proc()
+			_ = my_package.arr
 		}
 		`,
 		packages = {
@@ -369,6 +383,7 @@ semantic_tokens_imported_symbols :: proc(t: ^testing.T) {
 			MY_CONST :: 42
 			my_var: int
 			my_proc :: proc() {}
+			arr: [2]int
 			`,
 			},
 		},
@@ -385,6 +400,8 @@ semantic_tokens_imported_symbols :: proc(t: ^testing.T) {
 		{0, 11,  6, .Variable,  {}},          // [7]  my_var
 		{1,  3, 10, .Namespace, {.ReadOnly}}, // [8]  my_package
 		{0, 11,  7, .Function,  {.ReadOnly}}, // [9]  my_proc
+		{1,  7, 10, .Namespace, {.ReadOnly}}, // [10] my_package
+		{0, 11,  3, .Variable,  {}},          // [11] arr
 	})
 }
 
@@ -452,5 +469,100 @@ semantic_tokens_alias_from_poly_struct :: proc(t: ^testing.T) {
 		{1, 2,  3, .Struct,        {.ReadOnly}}, // [2]  Bar
 		{0, 7,  3, .Struct,        {.ReadOnly}}, // [3]  Foo
 		{0, 4,  3, .Type,          {.ReadOnly}}, // [4]  int
+	})
+}
+
+@(test)
+semantic_tokens_chained_generic_alias :: proc(t: ^testing.T) {
+	src := test.Source {
+		main = `package test
+Foo :: struct($A: typeid){}
+Bar :: Foo(f32)
+Baz :: Bar
+Qux :: Baz
+`,
+	}
+
+	test.expect_semantic_tokens(t, &src, {
+		{1, 0,  3, .Struct,        {.ReadOnly}}, // [0] Foo
+		{0, 15, 1, .TypeParameter, {}},          // [1] A
+		{1, 0,  3, .Struct,        {.ReadOnly}}, // [2] Bar
+		{0, 7,  3, .Struct,        {.ReadOnly}}, // [3] Foo
+		{0, 4,  3, .Type,          {.ReadOnly}}, // [4] f32
+		{1, 0,  3, .Struct,        {.ReadOnly}}, // [5] Baz
+		{0, 7,  3, .Struct,        {.ReadOnly}}, // [6] Bar
+		{1, 0,  3, .Struct,        {.ReadOnly}}, // [7] Qux
+		{0, 7,  3, .Struct,        {.ReadOnly}}, // [8] Baz
+	})
+}
+
+@(test)
+semantic_tokens_soa_pointer_fields :: proc(t: ^testing.T) {
+	src := test.Source {
+		main = `package test
+		main :: proc() {
+			foo: #soa^#soa[]struct {bar: int}
+			x := foo.bar
+		}
+		`,
+	}
+
+	test.expect_semantic_tokens(t, &src, {
+		{1,  2, 4, .Function, {.ReadOnly}}, // [0]  main
+		{1,  3, 3, .Variable, {}},          // [1]  foo
+		{0, 24, 3, .Property, {}},          // [2]  bar (decl)
+		{0,  5, 3, .Type,     {.ReadOnly}}, // [3]  int
+		{1,  3, 1, .Variable, {}},          // [4]  x
+		{0,  5, 3, .Variable, {}},          // [5]  foo
+		{0,  4, 3, .Property, {}},          // [6]  bar
+	})
+}
+
+@(test)
+semantic_tokens_distinct_int :: proc(t: ^testing.T) {
+	src := test.Source {
+		main = `package test
+INT :: distinct int
+`,
+	}
+	test.expect_semantic_tokens(t, &src, {
+		{1,  0, 3, .Type, {.ReadOnly}}, // [0] INT
+		{0, 16, 3, .Type, {.ReadOnly}}, // [1] int
+	})
+}
+
+@(test)
+semantic_tokens_attribute_values :: proc(t: ^testing.T) {
+	src := test.Source {
+		main = `package test
+foo :: proc () {}
+@(private, deferred_none=foo)
+bar :: proc () {}
+`,
+	}
+	test.expect_semantic_tokens(t, &src, {
+		{1,  0,  3, .Function, {.ReadOnly}}, // [0] foo
+		{1,  2,  7, .Property, {.ReadOnly}}, // [1] private
+		{0,  9, 13, .Property, {.ReadOnly}}, // [2] deferred_none
+		{0, 14,  3, .Function, {.ReadOnly}}, // [3] foo
+		{1,  0,  3, .Function, {.ReadOnly}}, // [4] bar
+	})
+}
+
+@(test)
+semantic_tokens_parameter_shadowing :: proc(t: ^testing.T) {
+	src := test.Source {
+		main = `package test
+		foo :: proc(a: int) {
+			a := a
+		}
+`,
+	}
+	test.expect_semantic_tokens(t, &src, {
+		{1,  2, 3, .Function,  {.ReadOnly}}, // [0] foo
+		{0, 12, 1, .Parameter, {}},          // [1] a
+		{0,  3, 3, .Type,      {.ReadOnly}}, // [2] int
+		{1,  3, 1, .Variable,  {}},          // [3] a
+		{0,  5, 1, .Parameter, {}},          // [4] a
 	})
 }

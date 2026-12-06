@@ -4,7 +4,96 @@ package tests
 import "core:strings"
 import "core:testing"
 
+import "src:server"
 import test "src:testing"
+
+@(test)
+completion_insert_replace_edit :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+			target_extra :: proc(value: int) {}
+			main :: proc() {
+				_ = targ{*}et
+			}
+			`,
+		config = {enable_snippets = true, enable_procedure_snippet = true, completion_insert_replace_support = true},
+	}
+
+	expected_edit := server.InsertReplaceEdit {
+		newText = "target_extra($0)",
+		insert = {start = {line = 3, character = 8}, end = {line = 3, character = 12}},
+		replace = {start = {line = 3, character = 8}, end = {line = 3, character = 14}},
+	}
+
+	test.expect_completion_edits(t, &source, "", "target_extra", expected_edit)
+}
+
+@(test)
+completion_insert_replace_edit_fallback :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+			target_extra :: proc(value: int) {}
+			main :: proc() {
+				_ = targ{*}et
+			}
+			`,
+		config = {enable_snippets = true, enable_procedure_snippet = true, completion_insert_replace_support = false},
+	}
+
+	expected_edit := server.TextEdit {
+		newText = "target_extra($0)",
+		range = {start = {line = 3, character = 8}, end = {line = 3, character = 12}},
+	}
+
+	test.expect_completion_edits(t, &source, "", "target_extra", expected_edit)
+}
+
+@(test)
+completion_insert_replace_edit_utf16 :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Thing :: struct {héllö_extra: int}
+		main :: proc() {
+			thing: Thing
+			_ = "😀"; _ = thing.héll{*}ö
+		}
+		`,
+		config = {completion_insert_replace_support = true},
+	}
+
+	test.expect_completion_edits(
+		t,
+		&source,
+		".",
+		"héllö_extra",
+		server.InsertReplaceEdit {
+			newText = "héllö_extra",
+			insert = {start = {line = 4, character = 23}, end = {line = 4, character = 27}},
+			replace = {start = {line = 4, character = 23}, end = {line = 4, character = 28}},
+		},
+	)
+}
+
+@(test)
+completion_insert_replace_with_additional_edits :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			_ = ff{*}
+		}
+		`,
+		config = {enable_snippets = true, completion_insert_replace_support = true},
+	}
+
+	test.expect_completion_edits(
+		t,
+		&source,
+		"",
+		"ff",
+		nil,
+		{{newText = "import \"core:fmt\" \n", range = {start = {line = 2}, end = {line = 2}}}},
+	)
+}
 
 @(test)
 ast_simple_struct_completion :: proc(t: ^testing.T) {
@@ -2991,63 +3080,6 @@ ast_generics_pointer_poly :: proc(t: ^testing.T) {
 	}
 
 	test.expect_completion_docs(t, &source, ".", {"AAA.value: ^int"})
-
-}
-
-
-@(test)
-ast_enumerated_array_index_completion :: proc(t: ^testing.T) {
-	source := test.Source {
-		main = `package main
-		Direction :: enum {
-			North,
-			East,
-			South,
-			West,
-		}
-
-		Direction_Vectors :: [Direction][2]int {
-			.North = {0, -1},
-			.East  = {+1, 0},
-			.South = {0, +1},
-			.West  = {-1, 0},
-		}
-
-		main :: proc() {
-			Direction_Vectors[.{*}]
-		}
-		`,
-	}
-
-	test.expect_completion_labels(t, &source, ".", {"North", "East", "South", "West"})
-}
-
-
-@(test)
-ast_enumerated_array_range_completion :: proc(t: ^testing.T) {
-	source := test.Source {
-		main = `package main
-		Enum :: enum {
-			Foo,
-			Bar,
-			Baz,
-		}
-
-		ARRAY :: [Enum]string{
-			.Foo = "foo",
-			.Bar = "bar",
-			.Baz = "baz",
-		}
-
-		main :: proc() {
-			for item, indezx in ARRAY {
-				indez{*} 
-			}
-		}
-		`,
-	}
-
-	test.expect_completion_docs(t, &source, "", {"test.indezx: test.Enum"})
 }
 
 @(test)
@@ -3652,11 +3684,84 @@ ast_completion_enumerated_array :: proc(t: ^testing.T) {
 		Bar :: struct {}
 
 		db_data: [Foo]Bar = {
+			{*}
+		}
+		`,
+	}
+	test.expect_completion_labels(t, &source, "", {".Foo1", ".Foo2"})
+}
+
+@(test)
+ast_completion_enumerated_array_dot :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: enum {
+			Foo1,
+			Foo2,
+		}
+
+		Bar :: struct {}
+
+		db_data: [Foo]Bar = {
 			.{*}
 		}
 		`,
 	}
 	test.expect_completion_docs(t, &source, "", {".Foo1", ".Foo2"})
+}
+
+@(test)
+ast_enumerated_array_index_completion :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package main
+		Direction :: enum {
+			North,
+			East,
+			South,
+			West,
+		}
+
+		Direction_Vectors :: [Direction][2]int {
+			.North = {0, -1},
+			.East  = {+1, 0},
+			.South = {0, +1},
+			.West  = {-1, 0},
+		}
+
+		main :: proc() {
+			Direction_Vectors[.{*}]
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"North", "East", "South", "West"})
+}
+
+@(test)
+ast_enumerated_array_range_completion :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package main
+		Enum :: enum {
+			Foo,
+			Bar,
+			Baz,
+		}
+
+		ARRAY :: [Enum]string{
+			.Foo = "foo",
+			.Bar = "bar",
+			.Baz = "baz",
+		}
+
+		main :: proc() {
+			for item, indezx in ARRAY {
+				indez{*} 
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, "", {"test.indezx: test.Enum"})
 }
 
 @(test)
@@ -3726,7 +3831,7 @@ ast_completion_nested_enumerated_array :: proc(t: ^testing.T) {
 		`,
 	}
 
-	test.expect_completion_docs(t, &source, "", {"test.Foo: .Foo1"}, {"test.Foo: .Foo2"})
+	test.expect_completion_labels(t, &source, "", {".Foo1"}, {".Foo2"})
 }
 
 @(test)
@@ -5572,6 +5677,33 @@ ast_completion_fake_method_proc_group_single_arg_cursor_position :: proc(t: ^tes
 }
 
 @(test)
+ast_completion_fake_method_using_subtype :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		import "lib"
+		main :: proc() {
+			outer: lib.Outer
+			outer.{*}
+		}
+		`,
+		packages = {
+			{
+				pkg = "lib",
+				source = `package lib
+					Inner :: struct {foo: int, using outer: Outer} // Infinite recursion check
+					Outer :: struct {using inner: Inner}
+
+					takes_inner :: proc (inner: Inner) {}
+				`,
+			},
+		},
+		config = {enable_fake_method = true},
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"takes_inner", "inner", "foo"})
+}
+
+@(test)
 ast_completion_fake_method_proc_alias :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
@@ -5912,6 +6044,7 @@ ast_completion_super_enum_assignment :: proc(t: ^testing.T) {
 
 @(test)
 ast_completion_skip_test_procs :: proc(t: ^testing.T) {
+
 	source := test.Source {
 		main = `package test
 			@(test)
@@ -5926,6 +6059,8 @@ ast_completion_skip_test_procs :: proc(t: ^testing.T) {
 			completion_exclude_attributes = {"test" = {}}
 		}
 	}
+	// completion_exclude_attributes is a map
+	defer delete(source.config.completion_exclude_attributes)
 
 	test.expect_completion_docs(t, &source, "", {"test.foo :: proc()"}, {"test.foo_test :: proc()"})
 }
@@ -5957,4 +6092,469 @@ ast_completion_nested_comp_lit_with_union :: proc(t: ^testing.T) {
 	}
 
 	test.expect_completion_docs(t, &source, "", {"A.some: int"})
+}
+
+@(test)
+ast_completion_const_key_in_struct_decl :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		FOO :: 8
+
+		Bar :: struct {
+			m: [F{*}]
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, "", {"test.FOO :: 8"})
+}
+
+@(test)
+ast_completion_const_key_in_struct_decl_recursive :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		FOO :: 8
+
+		Bar :: struct {
+			m: map[string][F{*}]
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, "", {"test.FOO :: 8"})
+}
+
+@(test)
+ast_completion_const_value_in_struct_decl :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		FOO :: 8
+		Foo :: struct{}
+
+		Bar :: struct {
+			m: map[string]F{*}
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, "", {"test.Foo :: struct{}"}, {"test.FOO :: 8"})
+}
+
+@(test)
+ast_distinct_selector_array_swizzle_completion :: proc(t: ^testing.T) {
+	packages := make([dynamic]test.Package, context.temp_allocator)
+
+	append(
+		&packages,
+		test.Package{pkg = "mypkg", source = `package mypkg
+			Vector4f32 :: [4]f32
+		`},
+	)
+
+	source := test.Source {
+		main     = `package main
+		import "mypkg"
+
+		Pixel :: distinct mypkg.Vector4f32
+
+		main :: proc() {
+			p: Pixel
+			p.{*}
+		}
+		`,
+		packages = packages[:],
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"x", "y", "z", "w", "r", "g", "b", "a"})
+}
+
+@(test)
+ast_attribute_completion :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package main
+		@({*})
+		foo :: proc() {}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, "@", {"deferred_none", "private", "require_results", "init"})
+}
+
+@(test)
+ast_attribute_completion_partial :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package main
+		@(deferred{*})
+		foo :: proc() {}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, "@", {"deferred_none", "deferred_in", "deferred_out"})
+}
+
+@(test)
+ast_attribute_completion_not_offered_in_code :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package main
+		main :: proc() {
+			my_local := 2
+			my_{*}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, "", {"my_local"}, {"deferred_none", "private"})
+}
+
+@(test)
+ast_attribute_completion_not_offered_in_comment :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package main
+		main :: proc() {
+			my_local := 2
+			// @todo my_{*}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, "", {"my_local"}, {"private", "deferred_none"})
+}
+
+@(test)
+ast_attribute_completion_not_offered_after_closed_attribute :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package main
+		@(private) my_glob{*}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, "", {}, {"private", "deferred_none"})
+}
+
+@(test)
+ast_attribute_completion_not_offered_for_value :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package main
+		my_cleanup :: proc() {}
+		@(deferred_none=my_{*})
+		foo :: proc() {}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, "", {"my_cleanup"}, {"private", "deferred_none"})
+}
+
+@(test)
+ast_attribute_completion_after_comma :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package main
+		@(link_name="foo", requ{*})
+		bar :: proc() {}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, "", {"require", "require_results"})
+}
+
+@(test)
+ast_completion_union_switch_uses_receiver :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package main
+		Foo :: union {f64, i64}
+
+		main :: proc() {
+			f: Foo
+			f.{*}
+		}
+		`,
+		config = {enable_snippets = true},
+	}
+
+	test.expect_completion_edit_text(t, &source, ".", "switch", "switch v in f {\n\t$0 \n}")
+}
+
+@(test)
+ast_completion_chained_generic_alias_field :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: struct($T: typeid) {foo: T}
+		Bar :: Foo(f32)
+		Baz :: Bar
+		Qux :: Baz
+
+		main :: proc() {
+			q: Qux
+			q.{*}
+		}
+		`,
+		packages = {},
+	}
+
+	// TODO: Qux field completions should display "Qux.foo: f32"
+	test.expect_completion_docs(t, &source, ".", {"Foo.foo: f32"})
+}
+
+@(test)
+ast_completion_soa_ignore_usings_swizzles :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: struct {
+			foo: int,
+		}
+		Bar :: struct {
+			using a: Foo,
+			b: [4]u8,
+		}
+
+		main :: proc() {
+			bars: #soa[3]Bar
+			bars.{*}
+		}
+		`,
+	}
+
+	test.expect_completion_docs(
+		t,
+		&source,
+		"",
+		{"bars.a: [3]Foo", "bars.b: [3][4]u8"},
+		{"bars.foo: [3]int", "x: u8", "r: u8"},
+	)
+}
+
+@(test)
+ast_completion_package_alias_from_another_file :: proc(t: ^testing.T) {
+	source := test.Source {
+		files = {
+			{
+				name = "main.odin",
+				source = `package test
+
+				main :: proc() {
+					my_package.{*}
+				}
+				`,
+			},
+			{
+				name = "foo.odin",
+				source = `package test
+
+				import "my_package"
+				my_package :: my_package
+				`,
+			},
+		},
+		packages = {
+			{
+				pkg = "my_package",
+				source = `package my_package
+
+				bar :: proc() {}
+				`,
+			},
+		},
+	}
+
+	test.expect_completion_docs(t, &source, ".", {"my_package.bar :: proc()"})
+}
+
+@(test)
+ast_completion_labels :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			foo: for {
+				break f{*}
+			}
+		}
+		`,
+		packages = {},
+	}
+
+	test.expect_completion_docs(t, &source, ".", {"test.foo: label"})
+}
+
+@(test)
+ast_completion_comp_lit_arg_in_proc_call_nested_in_comp_lit :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Inner :: struct {
+			top:   u16,
+			color: [4]f32,
+		}
+
+		Config :: struct {
+			borders: Inner,
+		}
+
+		make_thing :: proc(config: Config) -> int {
+			return 0
+		}
+
+		main :: proc() {
+			_ = []int{
+				make_thing({borders = { {*}}}),
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, "", {"Inner.top: u16", "Inner.color: [4]f32"})
+}
+
+@(test)
+ast_union_assertion_completion :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: struct {
+			bar: int,
+		}
+
+		Baz :: union {
+			Foo,
+		}
+
+		main :: proc() {
+			baz: Baz
+			baz.?.{*}
+
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, "", {"Foo.bar: int"})
+}
+
+@(test)
+ast_union_assertion_completion_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: struct {
+			f: int,
+		}
+
+		Bar :: struct {
+			b: string,
+		}
+
+		Baz :: union {
+			Foo,
+			Bar,
+		}
+
+		main :: proc() {
+			baz: Baz
+			baz.(Bar).{*}
+
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, "", {"Bar.b: string"}, {"Foo.f: int"})
+}
+
+@(test)
+ast_completion_comp_lit_binary_expr_operand :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Vec2 :: [2]f32
+		EDGE_EPS :: 0.01
+		to_tile :: proc(p: Vec2) -> [2]int { return {} }
+		main :: proc() {
+			x := f32(1)
+			right := to_tile(Vec2{x + x + 1 - EDGE_{*}, 0}).x
+		}
+		`,
+	}
+	test.expect_completion_docs(t, &source, "", {"test.EDGE_EPS :: 0.01"})
+}
+
+@(test)
+ast_completion_comp_lit_implicit_binary_expr_operand :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Vec2 :: [2]f32
+		EDGE_EPS :: 0.01
+		to_tile :: proc(p: Vec2) -> [2]int { return {} }
+		main :: proc() {
+			x := f32(1)
+			right := to_tile({x + x + 1 - EDGE_{*}, 0}).x
+		}
+		`,
+	}
+	test.expect_completion_docs(t, &source, "", {"test.EDGE_EPS :: 0.01"})
+}
+
+@(test)
+ast_completion_comp_lit_struct_binary_expr_operand :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: struct {
+			a: int,
+			b: int,
+		}
+		BAR :: 1
+		main :: proc() {
+			x := 1
+			f := Foo{x + BA{*}, 2}
+		}
+		`,
+	}
+	test.expect_completion_docs(t, &source, "", {"test.BAR :: 1"}, {"Foo.a: int", "Foo.b: int"})
+}
+
+@(test)
+ast_completion_comp_lit_struct_field_name_partial :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: struct {
+			alpha: int,
+			beta: int,
+		}
+		main :: proc() {
+			f := Foo{alpha = 1, be{*}}
+		}
+		`,
+	}
+	test.expect_completion_docs(t, &source, "", {"Foo.beta: int"}, {"Foo.alpha: int"})
+}
+
+@(test)
+ast_completion_or_return_field :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: struct {
+			foo: int,
+		}
+
+		bar :: proc() -> (Foo, bool) {}
+
+		main :: proc() {
+			f := (bar() or_return).{*}
+		}
+		`,
+	}
+	test.expect_completion_docs(t, &source, "", {"Foo.foo: int"})
+}
+
+@(test)
+ast_completion_using_poly_struct :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Array :: struct($T: typeid, $BUFFER_SIZE: int) {
+			buf: [BUFFER_SIZE]T,
+			len: int,
+		}
+		String :: struct($BUFFER_SIZE: int) {
+			using _: Array(byte, BUFFER_SIZE),
+		}
+
+		str: String(5)
+		main :: proc() {
+			str.{*}
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, ".", {"String.buf: [5]byte", "String.len: int"})
 }

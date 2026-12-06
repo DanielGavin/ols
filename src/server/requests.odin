@@ -1,6 +1,7 @@
 #+feature dynamic-literals
 package server
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:unicode/utf8"
 
@@ -14,9 +15,9 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
-import "core:time"
 
 import "src:common"
+import "src:spall"
 
 Header :: struct {
 	content_length: int,
@@ -49,8 +50,9 @@ RequestThreadData :: struct {
 
 Request :: struct {
 	// Nil id means it's a notification - do not respond
-	id:    RequestId,
-	value: json.Value,
+	id:       RequestId,
+	value:    json.Value,
+	sequence: int,
 }
 
 
@@ -60,7 +62,13 @@ requests_mutex: sync.Mutex
 requests: [dynamic]Request
 deletings: [dynamic]Request
 
+request_sequence:                int
+latest_document_change_sequence: int
+active_request_sequence:         int
+
 thread_request_main :: proc(data: rawptr) {
+	spall.thread("request")
+
 	request_data := cast(^RequestThreadData)data
 
 	for common.config.running {
@@ -111,11 +119,17 @@ thread_request_main :: proc(data: rawptr) {
 
 		method := root["method"].(json.String)
 
+		spall.trace("request", fmt.tprint(method, id))
+
 		if method == "$/cancelRequest" {
 			append(&deletings, Request{id = id})
 			json.destroy_value(root)
 		} else {
-			append(&requests, Request{id = id, value = root})
+			request_sequence += 1
+			if method == "textDocument/didChange" {
+				intrinsics.atomic_store(&latest_document_change_sequence, request_sequence)
+			}
+			append(&requests, Request{id = id, value = root, sequence = request_sequence})
 			sync.sema_post(&requests_semaphore)
 		}
 
@@ -271,6 +285,10 @@ consume_requests :: proc(config: ^common.Config, writer: ^Writer) -> bool {
 	temp_requests := make([dynamic]Request, 0, context.allocator)
 	defer delete(temp_requests)
 
+	if sync.atomic_exchange(&semantics_store.refresh, false) && config.enable_compiler_semantics {
+		semantics_refresh(config, writer)
+	}
+
 	sync.mutex_lock(&requests_mutex)
 
 	for d in deletings {
@@ -298,6 +316,7 @@ consume_requests :: proc(config: ^common.Config, writer: ^Writer) -> bool {
 
 	for ; request_index < len(temp_requests); request_index += 1 {
 		request := temp_requests[request_index]
+		active_request_sequence = request.sequence
 		call(request.value, request.id, writer, config)
 		clear_index_cache()
 		free_all(context.temp_allocator)
@@ -320,6 +339,10 @@ consume_requests :: proc(config: ^common.Config, writer: ^Writer) -> bool {
 	}
 
 	return true
+}
+
+semantic_tokens_request_is_stale :: proc() -> bool {
+	return intrinsics.atomic_load(&latest_document_change_sequence) > active_request_sequence
 }
 
 
@@ -346,41 +369,45 @@ call :: proc(value: json.Value, id: RequestId, writer: ^Writer, config: ^common.
 		return
 	}
 
-	diff: time.Duration
-	{
-		time.SCOPED_TICK_DURATION(&diff)
-
-		if fn, ok := call_map[method]; !ok {
-            // nil id == notification - do not respond
-            if id != nil {
-			response := make_response_message_error(
-				id = id,
-				error = ResponseError{code = .MethodNotFound, message = ""},
-			)
+	if fn, ok := call_map[method]; !ok {
+		// nil id == notification - do not respond
+		if id != nil {
+		response := make_response_message_error(
+			id = id,
+			error = ResponseError{code = .MethodNotFound, message = ""},
+		)
+		send_error(response, writer)
+		}
+	} else {
+		params := root["params"]
+		spall.trace(method)
+		err := fn(params, id, config, writer)
+		// nil id == notification - do not respond
+		if err != .None && id != nil {
+			response := make_response_message_error(id = id, error = ResponseError{code = err, message = ""})
 			send_error(response, writer)
-            }
-		} else {
-			err := fn(root["params"], id, config, writer)
-			// nil id == notification - do not respond
-			if err != .None && id != nil {
-				response := make_response_message_error(id = id, error = ResponseError{code = err, message = ""})
-				send_error(response, writer)
-			}
 		}
 	}
-
-	//log.errorf("time duration %v for %v", time.duration_milliseconds(diff), method)
 }
 
 read_ols_initialize_options :: proc(config: ^common.Config, ols_config: OlsConfig, uri: common.Uri) {
-	config.disable_parser_errors = ols_config.disable_parser_errors.(bool) or_else config.disable_parser_errors
+	if v, ok := ols_config.enable_parser_errors.(bool); ok {
+		config.enable_parser_errors = v
+	} else if v, ok := ols_config.disable_parser_errors.(bool); ok {
+		config.enable_parser_errors = !v
+	}
+	config.enable_diagnostics = ols_config.enable_diagnostics.(bool) or_else config.enable_diagnostics
 	config.thread_count = ols_config.thread_pool_count.(int) or_else config.thread_count
 	config.enable_document_symbols = ols_config.enable_document_symbols.(bool) or_else config.enable_document_symbols
+	config.enable_completions = ols_config.enable_completions.(bool) or_else config.enable_completions
 	config.enable_format = ols_config.enable_format.(bool) or_else config.enable_format
 	config.enable_hover = ols_config.enable_hover.(bool) or_else config.enable_hover
+	config.enable_hover_layout = ols_config.enable_hover_layout.(bool) or_else config.enable_hover_layout
 	config.enable_semantic_tokens = ols_config.enable_semantic_tokens.(bool) or_else config.enable_semantic_tokens
 	config.enable_unused_imports_reporting =
 		ols_config.enable_unused_imports_reporting.(bool) or_else config.enable_unused_imports_reporting
+	config.enable_unused_imports_on_change =
+		ols_config.enable_unused_imports_on_change.(bool) or_else config.enable_unused_imports_on_change
 	config.enable_procedure_context =
 		ols_config.enable_procedure_context.(bool) or_else config.enable_procedure_context
 	config.enable_snippets = ols_config.enable_snippets.(bool) or_else config.enable_snippets
@@ -403,12 +430,24 @@ read_ols_initialize_options :: proc(config: ^common.Config, ols_config: OlsConfi
 		ols_config.enable_procedure_snippet.(bool) or_else config.enable_procedure_snippet
 
 	config.enable_auto_import = ols_config.enable_auto_import.(bool) or_else config.enable_auto_import
+	config.enable_auto_import_skip_hidden_paths =
+		ols_config.enable_auto_import_skip_hidden_paths.(bool) or_else config.enable_auto_import_skip_hidden_paths
+	config.enable_add_import_to_bottom = ols_config.enable_add_import_to_bottom.(bool) or_else config.enable_add_import_to_bottom
 
 	config.enable_checker_only_saved =
 		ols_config.enable_checker_only_saved.(bool) or_else config.enable_checker_only_saved
 
 	config.enable_checker_workspace_diagnostics =
 		ols_config.enable_checker_workspace_diagnostics.(bool) or_else config.enable_checker_workspace_diagnostics
+
+	config.enable_checker_on_change = ols_config.enable_checker_on_change.(bool) or_else config.enable_checker_on_change
+	config.checker_on_change_delay  = ols_config.checker_on_change_delay.(int)   or_else config.checker_on_change_delay
+
+	config.enable_compiler_semantics =
+		ols_config.enable_compiler_semantics.(bool) or_else config.enable_compiler_semantics
+
+	config.enable_fade_untaken_when_branches =
+		ols_config.enable_fade_untaken_when_branches.(bool) or_else config.enable_fade_untaken_when_branches
 
 	if ols_config.odin_command != "" {
 		config.odin_command = strings.clone(ols_config.odin_command, context.temp_allocator)
@@ -569,11 +608,9 @@ read_ols_initialize_options :: proc(config: ^common.Config, ols_config: OlsConfi
 			config.collections[strings.clone(it.name)] = strings.clone(slashed_path)
 		}
 	}
+}
 
-	// Ideally we'd disallow specifying the builtin `base`, `core` and `vendor` completely
-	// because using `odin root` is always correct, but I suspect a lot of people have this in
-	// their config and it would break.
-
+resolve_default_collections :: proc(config: ^common.Config, uri: common.Uri) {
 	odin_core_env: string
 	if config.odin_root_override != "" {
 		odin_core_env = config.odin_root_override
@@ -587,7 +624,7 @@ read_ols_initialize_options :: proc(config: ^common.Config, ols_config: OlsConfi
 		if !filepath.is_abs(odin_bin) {
 			// Join with the project path
 			tmp_path := path.join(elems = {uri.path, odin_bin})
-			if os.exists(tmp_path) {
+			if os.is_file(tmp_path) {
 				odin_bin = tmp_path
 			}
 		}
@@ -692,19 +729,24 @@ request_initialize :: proc(
 	}
 
 	config.enable_hover = true
+	config.enable_hover_layout = false
 	config.enable_format = true
 
 	config.enable_inlay_hints_params = false
 	config.enable_inlay_hints_default_params = false
 	config.enable_inlay_hints_implicit_return = false
 
-	config.disable_parser_errors = false
+	config.enable_parser_errors = true
+	config.enable_diagnostics = true
 	config.thread_count = 2
 	config.enable_document_symbols = true
+	config.enable_completions = true
 	config.enable_format = true
 	config.enable_hover = true
+	config.enable_hover_layout = false
 	config.enable_semantic_tokens = false
 	config.enable_unused_imports_reporting = true
+	config.enable_unused_imports_on_change = false
 	config.enable_procedure_context = false
 	config.enable_snippets = false
 	config.enable_references = true
@@ -720,7 +762,12 @@ request_initialize :: proc(
 	config.enable_procedure_snippet = true
 	config.enable_checker_only_saved = true
 	config.enable_checker_workspace_diagnostics = false
+	config.enable_checker_on_change = false
+	config.checker_on_change_delay = 400
+	config.enable_compiler_semantics = false
+	config.enable_fade_untaken_when_branches = true
 	config.enable_auto_import = true
+	config.enable_auto_import_skip_hidden_paths = true
 
 	read_ols_config :: proc(file: string, config: ^common.Config, uri: common.Uri) -> (ok: bool) {
 		data, err := os.read_entire_file(file, context.temp_allocator)
@@ -763,6 +810,7 @@ request_initialize :: proc(
 		ols_config_path := path.join(elems = {uri.path, "ols.json"}, allocator = context.temp_allocator)
 		read_ols_config(ols_config_path, config, uri)
 	}
+	resolve_default_collections(config, uri)
 
 	for format in initialize_params.capabilities.textDocument.hover.contentFormat {
 		if format == "markdown" {
@@ -778,6 +826,8 @@ request_initialize :: proc(
 
 	config.enable_label_details =
 		initialize_params.capabilities.textDocument.completion.completionItem.labelDetailsSupport
+	config.completion_insert_replace_support =
+		initialize_params.capabilities.textDocument.completion.completionItem.insertReplaceSupport
 
 	client_snippet_supprot := initialize_params.capabilities.textDocument.completion.completionItem.snippetSupport
 	config.enable_snippets &= client_snippet_supprot
@@ -828,13 +878,11 @@ request_initialize :: proc(
 				hoverProvider = config.enable_hover,
 				documentFormattingProvider = config.enable_format,
 				documentLinkProvider = {resolveProvider = false},
-				codeActionProvider = {resolveProvider = false, codeActionKinds = {"refactor.rewrite"}},
+				codeActionProvider = {resolveProvider = false, codeActionKinds = {"refactor.rewrite", "source.organizeImports"}},
 			},
 		},
 		id = id,
 	)
-
-	send_response(response, writer)
 
 	/*
 		Add runtime package
@@ -845,8 +893,6 @@ request_initialize :: proc(
 		append(&indexer.builtin_packages, indexer.runtime_package)
 	}
 
-	file_resolve_cache.files = make(map[string]FileResolve, 200)
-
 	builtin_path := get_builtin_path(context.allocator)
 	config.builtin_path = builtin_path
 	// we still need to ensure the index is setup even if the builtin folder was not found
@@ -856,11 +902,14 @@ request_initialize :: proc(
 		try_build_package(pkg)
 	}
 
+	find_all_package_aliases(config)
+
+	// Finish synchronous setup before announcing that the server is ready.
+	send_response(response, writer)
+
 	if initialize_params.capabilities.workspace.didChangeWatchedFiles.dynamicRegistration {
 		register_dynamic_capabilities(writer)
 	}
-
-	find_all_package_aliases()
 
 	return .None
 }
@@ -1032,6 +1081,12 @@ request_completion :: proc(
 		return .ParseError
 	}
 
+	if !config.enable_completions {
+		response := make_response_message(params = CompletionList{}, id = id)
+		send_response(response, writer)
+		return .None
+	}
+
 	completition_params: CompletionParams
 
 	if unmarshal(params, completition_params, context.temp_allocator) != nil {
@@ -1172,6 +1227,26 @@ notification_did_open :: proc(
 	}
 
 	document := document_get(open_params.textDocument.uri)
+	if document != nil {
+		document.version = open_params.textDocument.version
+	}
+
+	if document != nil && config.enable_compiler_semantics {
+		// a workspace file is checked when opened, so the compiler's semantics are there before the first save
+		sync.mutex_lock(&semantics_store.mutex)
+		checked := semantics_file_of(document) != nil
+		sync.mutex_unlock(&semantics_store.mutex)
+		if !checked {
+			key := semantics_key(document.fullpath)
+			for workspace in config.workspace_folders {
+				uri := common.parse_uri(workspace.uri, context.temp_allocator) or_continue
+				if strings.has_prefix(key, fmt.tprintf("%s/", strings.trim_right(semantics_key(uri.path), "/"))) {
+					queue_check_request(.Saved, document.fullpath, config)
+					break
+				}
+			}
+		}
+	}
 
 	check_unused_imports(document, config)
 
@@ -1198,13 +1273,31 @@ notification_did_change :: proc(
 		return .ParseError
 	}
 
-	document_apply_changes(
+	if err := document_apply_changes(
 		change_params.textDocument.uri,
 		change_params.contentChanges,
 		change_params.textDocument.version,
 		config,
 		writer,
-	)
+	); err != .None {
+		return err
+	}
+
+	if config.enable_unused_imports_on_change {
+		document := document_get(change_params.textDocument.uri)
+		if document != nil {
+			check_unused_imports(document, config)
+		}
+		push_diagnostics(writer)
+	}
+
+	if config.enable_checker_on_change {
+		document := document_get(change_params.textDocument.uri)
+		if document != nil {
+			queue_check_request(.Changed, document.fullpath, config)
+		}
+		document_release(document)
+	}
 
 	return .None
 }
@@ -1271,14 +1364,16 @@ notification_did_save :: proc(
 
 	corrected_uri := common.create_uri(fullpath, context.temp_allocator)
 
+	// NOTE(bill): we queue first so that the check runes whilst unused imports are found
+	// Meaning it can resolve the whole file still
+	queue_check_request(.Saved, corrected_uri.path, config)
+
 	document := document_get(save_params.textDocument.uri)
-	if document != nil {
+	if document != nil && (!config.enable_compiler_semantics || !sync.atomic_load(&semantics_store.loaded)) {
 		check_unused_imports(document, config)
 	}
 
 	push_diagnostics(writer)
-
-	queue_check_request(.Saved, corrected_uri.path, config)
 
 	return .None
 }
@@ -1315,12 +1410,13 @@ request_semantic_token_full :: proc(
 	tokens_params: SemanticTokensResponseParams
 
 	if config.enable_semantic_tokens {
-		resolve_entire_file_cached(document)
-
-		if file, ok := file_resolve_cache.files[document.uri.uri]; ok {
-			tokens := get_semantic_tokens(document, range, file.symbols)
-			tokens_params = semantic_tokens_to_response_params(tokens)
+		symbols, completed := resolve_entire_file_cancellable(document, semantic_tokens_request_is_stale)
+		if !completed {
+			return .RequestCancelled
 		}
+
+		tokens := get_semantic_tokens(document, range, symbols)
+		tokens_params = semantic_tokens_to_response_params(tokens)
 	}
 
 	response := make_response_message(params = tokens_params, id = id)
@@ -1357,9 +1453,12 @@ request_semantic_token_range :: proc(
 	tokens_params: SemanticTokensResponseParams
 
 	if config.enable_semantic_tokens {
-		file := resolve_ranged_file_cached(document, semantic_params.range, context.temp_allocator)
+		symbols, completed := resolve_entire_file_cancellable(document, semantic_tokens_request_is_stale)
+		if !completed {
+			return .RequestCancelled
+		}
 
-		tokens := get_semantic_tokens(document, semantic_params.range, file.symbols)
+		tokens := get_semantic_tokens(document, semantic_params.range, symbols)
 		tokens_params = semantic_tokens_to_response_params(tokens)
 	}
 
@@ -1424,7 +1523,7 @@ request_hover :: proc(params: json.Value, id: RequestId, config: ^common.Config,
 
 	hover: Hover
 	valid: bool
-	hover, valid, ok = get_hover_information(document, hover_params.position)
+	hover, valid, ok = get_hover_information(document, hover_params.position, config)
 
 	if !ok {
 		return .InternalError
@@ -1459,9 +1558,9 @@ request_inlay_hint :: proc(
 	document := document_get(inlay_params.textDocument.uri)
 	if document == nil do return .InternalError
 
-	file := resolve_ranged_file_cached(document, inlay_params.range, context.temp_allocator)
+	symbols := resolve_entire_file(document)
 
-	hints, hints_ok := get_inlay_hints(document, inlay_params.range, file.symbols, config)
+	hints, hints_ok := get_inlay_hints(document, inlay_params.range, symbols, config)
 	if !hints_ok do return .InternalError
 
 	response := make_response_message(params = hints, id = id)
@@ -1700,7 +1799,7 @@ request_code_action :: proc(
 	}
 
 	code_actions: []CodeAction
-	code_actions, ok = get_code_actions(document, code_action_params.range, config)
+	code_actions, ok = get_code_actions(document, code_action_params.context_, code_action_params.range, config)
 	if !ok {
 		return .InternalError
 	}
@@ -1729,13 +1828,13 @@ notification_did_change_watched_files :: proc(
 		return .ParseError
 	}
 
+	package_aliases_changed := false
 	for change in did_change_watched_files_params.changes {
 		if change.type == cast(int)FileChangeType.Deleted {
 			if uri, ok := common.parse_uri(change.uri, context.temp_allocator); ok {
 				remove_index_file(uri)
 			}
-			clear_all_package_aliases()
-			find_all_package_aliases()
+			package_aliases_changed = true
 		} else {
 			if uri, ok := common.parse_uri(change.uri, context.temp_allocator); ok {
 				if data, err := os.read_entire_file(uri.path, context.temp_allocator); err == nil {
@@ -1743,10 +1842,13 @@ notification_did_change_watched_files :: proc(
 				}
 			}
 			if change.type == cast(int)FileChangeType.Created {
-				clear_all_package_aliases()
-				find_all_package_aliases()
+				package_aliases_changed = true
 			}
 		}
+	}
+	if package_aliases_changed {
+		clear_all_package_aliases()
+		find_all_package_aliases(config)
 	}
 
 	if config.enable_checker_workspace_diagnostics {
@@ -1778,11 +1880,15 @@ notification_workspace_did_change_configuration :: proc(
 		return .ParseError
 	}
 
+	previous_skip_hidden_paths := config.enable_auto_import_skip_hidden_paths
 	ols_config := workspace_config_params.settings
 
 	if uri, ok := common.parse_uri(config.workspace_folders[0].uri, context.temp_allocator); ok {
 		read_ols_initialize_options(config, ols_config, uri)
+		resolve_default_collections(config, uri)
 	}
+	refresh_package_aliases_if_hidden_paths_changed(previous_skip_hidden_paths, config)
+
 	if config.enable_checker_workspace_diagnostics {
 		queue_check_request(.Workspace, {}, config)
 	}

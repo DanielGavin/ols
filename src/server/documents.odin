@@ -1,8 +1,9 @@
 package server
 
 import "base:intrinsics"
-import "core:os"
+import "base:runtime"
 
+import "core:os"
 import "core:fmt"
 import "core:log"
 import "core:mem/virtual"
@@ -14,6 +15,7 @@ import path "core:path/slashpath"
 import "core:strings"
 
 import "src:common"
+import "src:spall"
 
 ParserError :: struct {
 	message: string,
@@ -33,32 +35,70 @@ Package :: struct {
 }
 
 Document :: struct {
-	uri:              common.Uri,
-	fullpath:         string,
-	text:             []u8,
-	used_text:        int, //allow for the text to be reallocated with more data than needed
-	client_owned:     bool,
-	diagnosed_errors: bool,
-	ast:              ast.File,
-	imports:          []Package,
-	package_name:     string,
-	allocator:        ^virtual.Arena, //because parser does not support freeing I use arena allocators for each document
-	operating_on:     int, //atomic
-	version:          Maybe(int),
+	uri:                common.Uri,
+	fullpath:           string,
+	text:               []u8,
+	used_text:          int, //allow for the text to be reallocated with more data than needed
+	client_owned:       bool,
+	diagnosed_errors:   bool,
+	ast:                ast.File,
+	imports:            []Package,
+	package_name:       string,
+	allocator:          ^virtual.Arena, //because parser does not support freeing I use arena allocators for each document
+	symbol_cache_arena: ^virtual.Arena, // Separate so invalidation can reclaim caches without discarding the AST
+	operating_on:       int, //atomic
+	version:            Maybe(int),
+	session:            u64, // used to identify stale documents after re-opening.
+	symbols:            Maybe(SymbolAndNodeMap), // Cache resolved symbols for open documents, cleared on change
 }
 
 
 DocumentStorage :: struct {
 	documents:       map[string]Document,
 	free_allocators: [dynamic]^virtual.Arena,
+	next_session:    u64,
 }
 
 document_storage: DocumentStorage
 
+@(private = "file")
+document_get_new_symbol_cache_arena :: proc() -> ^virtual.Arena {
+	arena := new(virtual.Arena)
+	_ = virtual.arena_init_growing(arena)
+	return arena
+}
+
+@(private = "file")
+invalidate_document_symbol_cache :: proc(document: ^Document) {
+	if document.symbol_cache_arena != nil {
+		virtual.arena_free_all(document.symbol_cache_arena)
+	}
+	document.symbols = nil
+}
+
+invalidate_document_symbol_caches :: proc() {
+	for _, &document in document_storage.documents {
+		invalidate_document_symbol_cache(&document)
+	}
+}
+
+@(private = "file")
+destroy_document_symbol_cache :: proc(document: ^Document) {
+	if document.symbol_cache_arena != nil {
+		virtual.arena_destroy(document.symbol_cache_arena)
+		free(document.symbol_cache_arena)
+		document.symbol_cache_arena = nil
+	}
+	document.symbols = nil
+}
+
 document_storage_shutdown :: proc() {
-	for k, v in document_storage.documents {
-		virtual.arena_destroy(v.allocator)
-		free(v.allocator)
+	for k, &v in document_storage.documents {
+		if v.allocator != nil {
+			virtual.arena_destroy(v.allocator)
+			free(v.allocator)
+		}
+		destroy_document_symbol_cache(&v)
 		delete(k)
 	}
 
@@ -71,7 +111,7 @@ document_storage_shutdown :: proc() {
 	delete(document_storage.documents)
 }
 
-document_get_allocator :: proc() -> ^virtual.Arena {
+document_get_new_allocator :: proc() -> ^virtual.Arena {
 	if len(document_storage.free_allocators) > 0 {
 		return pop(&document_storage.free_allocators)
 	} else {
@@ -80,15 +120,18 @@ document_get_allocator :: proc() -> ^virtual.Arena {
 		return allocator
 	}
 }
-
+document_allocator :: proc(document: Document) -> (runtime.Allocator, bool) #optional_ok {
+	if document.symbol_cache_arena == nil do return {}, false
+	return virtual.arena_allocator(document.symbol_cache_arena), true
+}
 document_free_allocator :: proc(allocator: ^virtual.Arena) {
-	free_all(virtual.arena_allocator(allocator))
+	virtual.arena_free_all(allocator)
 	append(&document_storage.free_allocators, allocator)
 }
 
 document_get :: proc(uri_string: string) -> ^Document {
-	uri, parsed_ok := common.parse_uri(uri_string, context.temp_allocator)
 
+	uri, parsed_ok := common.parse_uri(uri_string, context.temp_allocator)
 	if !parsed_ok {
 		return nil
 	}
@@ -116,8 +159,10 @@ document_release :: proc(document: ^Document) {
 */
 
 document_open :: proc(uri_string: string, text: string, config: ^common.Config, writer: ^Writer) -> common.Error {
-	uri, parsed_ok := common.parse_uri(uri_string, context.allocator)
 
+	spall.trace(#procedure, uri_string)
+
+	uri, parsed_ok := common.parse_uri(uri_string, context.allocator)
 	if !parsed_ok {
 		log.error("Failed to parse uri")
 		return .ParseError
@@ -131,9 +176,13 @@ document_open :: proc(uri_string: string, text: string, config: ^common.Config, 
 
 		document.uri = uri
 		document.client_owned = true
+		document.version = nil
+		document_storage.next_session += 1
+		document.session = document_storage.next_session
 		document.text = transmute([]u8)text
 		document.used_text = len(document.text)
-		document.allocator = document_get_allocator()
+		document.allocator = document_get_new_allocator()
+		document.symbol_cache_arena = document_get_new_symbol_cache_arena()
 
 		document_setup(document)
 
@@ -141,12 +190,15 @@ document_open :: proc(uri_string: string, text: string, config: ^common.Config, 
 			return err
 		}
 	} else {
+		document_storage.next_session += 1
 		document := Document {
-			uri          = uri,
-			text         = transmute([]u8)text,
-			client_owned = true,
-			used_text    = len(text),
-			allocator    = document_get_allocator(),
+			uri                = uri,
+			text               = transmute([]u8)text,
+			client_owned       = true,
+			session            = document_storage.next_session,
+			used_text          = len(text),
+			allocator          = document_get_new_allocator(),
+			symbol_cache_arena = document_get_new_symbol_cache_arena(),
 		}
 
 		document_setup(&document)
@@ -194,7 +246,7 @@ document_setup :: proc(document: ^Document) {
 }
 
 /*
-	Function that applies changes to the given document through incremental syncronization
+	Function that applies changes to the given document through incremental synchronization
 */
 document_apply_changes :: proc(
 	uri_string: string,
@@ -203,6 +255,9 @@ document_apply_changes :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
+
+	spall.trace(#procedure, uri_string)
+
 	uri, parsed_ok := common.parse_uri(uri_string, context.temp_allocator)
 
 	if !parsed_ok {
@@ -290,19 +345,19 @@ document_close :: proc(uri_string: string) -> common.Error {
 		return .InvalidRequest
 	}
 
-	if document.uri.uri in file_resolve_cache.files {
-		delete_key(&file_resolve_cache.files, document.uri.uri)
-	}
-
 	document_free_allocator(document.allocator)
-
 	document.allocator = nil
+	destroy_document_symbol_cache(document)
 	document.client_owned = false
 
 	common.delete_uri(document.uri)
 
 	delete(document.text)
 	delete(document.package_name)
+	when ODIN_OS == .Windows {
+		// Only on Windows fullpath is allocated (replace_separators in document_setup); elsewhere it's an alias of uri.path
+		delete(document.fullpath)
+	}
 
 	document.used_text = 0
 
@@ -310,6 +365,9 @@ document_close :: proc(uri_string: string) -> common.Error {
 }
 
 document_refresh :: proc(document: ^Document, config: ^common.Config, writer: ^Writer) -> common.Error {
+
+	spall.trace(#procedure, document.fullpath)
+
 	errors, ok := parse_document(document, config)
 
 	if !ok {
@@ -329,9 +387,9 @@ document_refresh :: proc(document: ^Document, config: ^common.Config, writer: ^W
 	uri := common.create_uri(path, context.temp_allocator)
 
 	remove_diagnostics(.Syntax, uri.uri)
-	check_unused_imports(document, config)
+	remove_diagnostics(.Unused, uri.uri)
 
-	if writer != nil && !config.disable_parser_errors {
+	if writer != nil && config.enable_parser_errors {
 		document.diagnosed_errors = true
 
 		for error, i in errors {
@@ -370,6 +428,9 @@ parser_error_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {
 }
 
 parse_document :: proc(document: ^Document, config: ^common.Config) -> ([]ParserError, bool) {
+
+	spall.trace(#procedure, document.fullpath)
+
 	p := parser.Parser {
 		err   = parser_error_handler,
 		warn  = common.parser_warning_handler,
@@ -378,11 +439,8 @@ parse_document :: proc(document: ^Document, config: ^common.Config) -> ([]Parser
 
 	current_errors = make([dynamic]ParserError, context.temp_allocator)
 
-	if document.uri.uri in file_resolve_cache.files {
-		delete_key(&file_resolve_cache.files, document.uri.uri)
-	}
-
-	free_all(virtual.arena_allocator(document.allocator))
+	invalidate_document_symbol_cache(document)
+	virtual.arena_free_all(document.allocator)
 
 	context.allocator = virtual.arena_allocator(document.allocator)
 
@@ -402,7 +460,7 @@ parse_document :: proc(document: ^Document, config: ^common.Config) -> ([]Parser
 		pkg      = pkg,
 	}
 
-	parser.parse_file(&p, &document.ast)
+	parse_file(&p, &document.ast)
 
 	parse_imports(document, config)
 
@@ -415,6 +473,9 @@ parse_document :: proc(document: ^Document, config: ^common.Config) -> ([]Parser
 }
 
 parse_imports :: proc(document: ^Document, config: ^common.Config) {
+
+	spall.trace(#procedure, document.fullpath)
+
 	imports := make([dynamic]Package)
 
 	for imp, index in document.ast.imports {

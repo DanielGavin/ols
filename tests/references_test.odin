@@ -115,11 +115,10 @@ reference_variables_in_function_parameters :: proc(t: ^testing.T) {
 		`,
 	}
 
-	test.expect_reference_locations(
-		t,
-		&source,
-		{{range = {start = {line = 1, character = 22}, end = {line = 1, character = 23}}}},
-	)
+	test.expect_reference_locations(t, &source, {
+		{range = {start = {line = 1, character = 22}, end = {line = 1, character = 23}}},
+		{range = {start = {line = 2, character = 8}, end = {line = 2, character = 9}}},
+	})
 }
 
 @(test)
@@ -464,7 +463,7 @@ ast_reference_variable_in_switch_case :: proc(t: ^testing.T) {
 	}
 
 	locations := []common.Location {
-		{range = {start = {line = 17, character = 4}, end = {line = 17, character = 7}}},
+		{range = {start = {line = 16, character = 4}, end = {line = 16, character = 7}}},
 		{range = {start = {line = 17, character = 4}, end = {line = 17, character = 7}}},
 	}
 
@@ -785,11 +784,8 @@ ast_reference_struct_and_enum_variant_same_name :: proc(t: ^testing.T) {
 		{range = {start = {line = 7, character = 2}, end = {line = 7, character = 5}}},
 		{range = {start = {line = 12, character = 8}, end = {line = 12, character = 11}}},
 	}
-	expect_excluded := []common.Location {
-		{range = {start = {line = 11, character = 8}, end = {line = 11, character = 11}}},
-	}
 
-	test.expect_reference_locations(t, &source, locations[:], expect_excluded)
+	test.expect_reference_locations(t, &source, locations[:])
 }
 
 @(test)
@@ -1571,11 +1567,8 @@ ast_references_should_skip_declaration :: proc(t: ^testing.T) {
 	locations := []common.Location {
 		{range = {start = {line = 4, character = 8}, end = {line = 4, character = 11}}},
 	}
-	exclude := []common.Location{
-		{range = {start = {line = 1, character = 2}, end = {line = 1, character = 5}}},
-	}
 
-	test.expect_reference_locations(t, &source, locations, exclude, include_declaration = false)
+	test.expect_reference_locations(t, &source, locations, include_declaration = false)
 }
 
 @(test)
@@ -1649,4 +1642,120 @@ ast_reference_enum_field_value_reference  :: proc(t: ^testing.T) {
 	}
 
 	test.expect_reference_locations(t, &source, locations)
+}
+
+@(test)
+ast_references_chained_generic_alias :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: struct($T:typeid){foo: T}
+		Bar :: Foo(f32)
+		Baz :: Bar
+		Qux :: Baz
+
+		main :: proc() {
+			q: Qu{*}x
+		}
+		`,
+	}
+	locations := []common.Location {
+		{range = {start = {line = 4, character = 2}, end = {line = 4, character = 5}}},
+		{range = {start = {line = 7, character = 6}, end = {line = 7, character = 9}}},
+	}
+
+	test.expect_reference_locations(t, &source, locations[:], include_declaration = true)
+}
+
+@(test)
+ast_references_shadowed_variable_unresolved_call :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		main :: proc() {
+			foo: int
+
+			{
+				fo{*}o := bar()
+			}
+		}
+		`,
+	}
+
+	locations := []common.Location {
+		{range = {start = {line = 6, character = 4}, end = {line = 6, character = 7}}},
+	}
+
+	test.expect_reference_locations(t, &source, locations[:])
+}
+
+@(test)
+ast_references_labels :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		main :: proc() {
+			foo: for {
+				bar: if true {
+					break bar
+				} else {
+					continue fo{*}o
+				}
+			}
+		}
+		`,
+	}
+
+	locations := []common.Location {
+		{range = {start = {line = 3, character = 3}, end = {line = 3, character = 6}}},
+		{range = {start = {line = 7, character = 14}, end = {line = 7, character = 17}}},
+	}
+
+	test.expect_reference_locations(t, &source, locations[:])
+}
+
+@(test)
+ast_references_many_fields_across_packages :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		import "foo"
+		import "bar"
+
+		baz :: proc(f: ^foo.Foo) {
+			i := f.a.b{*}.c
+			j := f.a.b.d
+		}
+		`,
+		packages = {
+			{
+				pkg = "foo",
+				source = `package foo
+				import "../bar"
+
+				Foo :: struct {
+					a: bar.Bar,
+				}
+				`,
+			},
+			{
+				pkg = "bar",
+				source = `package bar
+				Bar :: struct {
+					b: Baz,
+				}
+
+				Baz :: struct {
+					c, d: int,
+				}
+				`,
+			},
+		},
+	}
+
+	locations := []common.Location {
+		{range = {start = {line = 6, character = 12}, end = {line = 6, character = 13}}},
+		{range = {start = {line = 7, character = 12}, end = {line = 7, character = 13}}},
+	}
+
+	test.expect_reference_locations(t, &source, locations[:])
 }

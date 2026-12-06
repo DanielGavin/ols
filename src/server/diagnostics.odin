@@ -1,14 +1,18 @@
 package server
 
+import "src:common"
 import "core:log"
 import "core:slice"
 import "core:strings"
 import "core:sync"
 
+import "src:spall"
+
 DiagnosticType :: enum {
 	Syntax,
 	Unused,
 	Check,
+	Inactive,
 }
 
 diagnostics: [DiagnosticType]map[string][dynamic]Diagnostic
@@ -16,8 +20,9 @@ diagnostic_mutex: sync.Mutex
 
 @(private = "file")
 remove_diagnostics_locked :: proc(type: DiagnosticType, uri: string) {
-	diagnostic_type := &diagnostics[type]
+	spall.trace(#procedure, uri)
 
+	diagnostic_type := &diagnostics[type]
 	if diagnostic_type == nil {
 		log.errorf("Diagnostic type did not exist: %v", type)
 		return
@@ -41,6 +46,12 @@ remove_diagnostics_locked :: proc(type: DiagnosticType, uri: string) {
 }
 
 add_diagnostics :: proc(type: DiagnosticType, uri: string, diagnostic: Diagnostic) {
+	spall.trace(#procedure, uri)
+
+	if !common.config.enable_diagnostics {
+		return
+	}
+
 	sync.lock(&diagnostic_mutex)
 	defer sync.unlock(&diagnostic_mutex)
 
@@ -91,6 +102,7 @@ clear_diagnostics :: proc(type: DiagnosticType) {
 		for diagnostic in diagnostic_array {
 			delete(diagnostic.message)
 			delete(diagnostic.code)
+			delete(diagnostic.tags)
 		}
 		clear(&diagnostic_array)
 	}
@@ -111,7 +123,16 @@ get_merged_diagnostics :: proc() -> map[string][dynamic]Diagnostic {
 				diagnostic_array = &merged_diagnostics[k]
 			}
 
-			append(diagnostic_array, ..v[:])
+			// cloned, as another thread can free them once this is unlocked
+			for diagnostic in v {
+				diagnostic := diagnostic
+				diagnostic.message = strings.clone(diagnostic.message, context.temp_allocator)
+				diagnostic.code = strings.clone(diagnostic.code, context.temp_allocator)
+				if diagnostic.tags != nil {
+					diagnostic.tags = slice.clone(diagnostic.tags, context.temp_allocator)
+				}
+				append(diagnostic_array, diagnostic)
+			}
 		}
 	}
 	return merged_diagnostics

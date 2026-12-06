@@ -204,8 +204,9 @@ GeneralClientCapabilities :: struct {
 }
 
 CompletionItemCapabilities :: struct {
-	snippetSupport:      bool,
-	labelDetailsSupport: bool,
+	snippetSupport:       bool,
+	labelDetailsSupport:  bool,
+	insertReplaceSupport: bool,
 }
 
 CompletionClientCapabilities :: struct {
@@ -255,8 +256,9 @@ TextDocumentIdentifier :: struct {
 }
 
 TextDocumentItem :: struct {
-	uri:  string,
-	text: string,
+	uri:     string,
+	text:    string,
+	version: int,
 }
 
 TextEdit :: struct {
@@ -268,6 +270,11 @@ InsertReplaceEdit :: struct {
 	insert:  common.Range,
 	newText: string,
 	replace: common.Range,
+}
+
+CompletionTextEdit :: union {
+	TextEdit,
+	InsertReplaceEdit,
 }
 
 DiagnosticSeverity :: enum {
@@ -379,7 +386,7 @@ CompletionItem :: struct {
 	insertTextFormat:    Maybe(InsertTextFormat),
 	insertText:          Maybe(string),
 	InsertTextMode:      Maybe(InsertTextMode),
-	textEdit:            Maybe(TextEdit),
+	textEdit:            CompletionTextEdit,
 	additionalTextEdits: Maybe([]TextEdit),
 	tags:                []CompletionItemTag,
 	deprecated:          bool,
@@ -416,7 +423,9 @@ OlsConfig :: struct {
 	collections:                             [dynamic]OlsConfigCollection,
 	thread_pool_count:                       Maybe(int),
 	enable_format:                           Maybe(bool),
+	enable_completions:                      Maybe(bool),
 	enable_hover:                            Maybe(bool),
+	enable_hover_layout:                     Maybe(bool),
 	enable_document_symbols:                 Maybe(bool),
 	enable_fake_methods:                     Maybe(bool),
 	enable_overload_resolution:              Maybe(bool),
@@ -432,15 +441,24 @@ OlsConfig :: struct {
 	enable_inlay_hints_optional_result:      Maybe(bool),
 	enable_semantic_tokens:                  Maybe(bool),
 	enable_unused_imports_reporting:         Maybe(bool),
+	enable_unused_imports_on_change:         Maybe(bool),
 	enable_procedure_context:                Maybe(bool),
 	enable_snippets:                         Maybe(bool),
 	enable_procedure_snippet:                Maybe(bool),
 	enable_checker_only_saved:               Maybe(bool),
 	enable_checker_workspace_diagnostics:    Maybe(bool),
+	enable_checker_on_change:                Maybe(bool),
+	checker_on_change_delay:                 Maybe(int),
+	enable_compiler_semantics:               Maybe(bool),
+	enable_fade_untaken_when_branches:       Maybe(bool),
 	enable_auto_import:                      Maybe(bool),
+	enable_auto_import_skip_hidden_paths:    Maybe(bool),
+	enable_add_import_to_bottom:             Maybe(bool),
 	enable_code_action_invert_if:            Maybe(bool),
 	struct_fields_underscore_visibility: 	 string,
+	enable_parser_errors:                    Maybe(bool),
 	disable_parser_errors:                   Maybe(bool),
+	enable_diagnostics:                      Maybe(bool),
 	verbose:                                 Maybe(bool),
 	file_log:                                Maybe(bool),
 	odin_command:                            string,

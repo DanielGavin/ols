@@ -12,6 +12,7 @@ import "core:slice"
 import "core:strings"
 
 import "src:common"
+import "src:spall"
 
 prepare_references :: proc(
 	document: ^Document,
@@ -22,8 +23,15 @@ prepare_references :: proc(
 	resolve_flag: ResolveReferenceFlag,
 	ok: bool,
 ) {
-	ok = false
+	spall.trace(#procedure, document.fullpath)
+
 	pkg := ""
+
+	if position_context.label != nil && position_in_node(position_context.label, position_context.position) {
+		if symbol, ok := resolve_label(ast_context, position_context.label.name); ok {
+			return symbol, .Identifier, true
+		}
+	}
 
 	if position_context.enum_type != nil {
 		found := false
@@ -239,6 +247,8 @@ resolve_references :: proc(
 	[]common.Location,
 	bool,
 ) {
+	spall.trace(#procedure, document.fullpath)
+
 	locations := make([dynamic]common.Location, 0, ast_context.allocator)
 	fullpaths := make([dynamic]string, 0, ast_context.allocator)
 
@@ -248,7 +258,7 @@ resolve_references :: proc(
 	}
 
 	target_name := get_target_name(position_context, resolve_flag)
-	symbols_and_nodes := resolve_entire_file(document, resolve_flag, ast_context.allocator, target_name)
+	symbols_and_nodes := resolve_entire_file_for_references(document, ast_context.allocator, resolve_flag, target_name)
 
 	for k, v in symbols_and_nodes {
 		if strings.equal_fold(v.symbol.uri, symbol.uri) && v.symbol.range == symbol.range {
@@ -289,17 +299,13 @@ resolve_references :: proc(
 
 
 	arena: runtime.Arena
-
-	_ = runtime.arena_init(&arena, mem.Megabyte * 40, runtime.default_allocator())
-
+	_ = runtime.arena_init(&arena, mem.Megabyte * 40, context.allocator)
 	defer runtime.arena_destroy(&arena)
 
-	context.allocator = runtime.arena_allocator(&arena)
+	for fullpath in slice.unique(fullpaths[:]) {
 
-	paths := slice.unique(fullpaths[:])
-
-	for fullpath in paths {
-		defer free_all(context.allocator)
+		context.allocator = runtime.arena_allocator(&arena)
+		defer runtime.arena_free_all(&arena)
 
 		fullpath := fullpath
 		when ODIN_OS == .Windows {
@@ -343,7 +349,7 @@ resolve_references :: proc(
 			pkg      = pkg,
 		}
 
-		ok := parser.parse_file(&p, &file)
+		ok := parse_file(&p, &file)
 
 		if !ok {
 			if !is_ols_builtin_file(fullpath) {
@@ -376,7 +382,7 @@ resolve_references :: proc(
 		}
 
 		if in_pkg || symbol.pkg == document.package_name {
-			symbols_and_nodes := resolve_entire_file(&document, resolve_flag, context.allocator, target_name)
+			symbols_and_nodes := resolve_entire_file_for_references(&document, context.allocator, resolve_flag, target_name)
 			for k, v in symbols_and_nodes {
 				if strings.equal_fold(v.symbol.uri, symbol.uri) && v.symbol.range == symbol.range {
 					node_uri := common.create_uri(v.node.pos.file, ast_context.allocator)
@@ -414,6 +420,12 @@ get_references :: proc(
 	[]common.Location,
 	bool,
 ) {
+	if common.config.enable_compiler_semantics {
+		if locations, ok := semantics_references(document, position, current_file_only, include_declaration); ok {
+			return locations, true
+		}
+	}
+
 	ast_context := make_ast_context(
 		document.ast,
 		document.imports,

@@ -75,6 +75,8 @@ Options:
 
 - `enable_hover`: Enables hover feature. _(Enabled by default)_
 
+- `enable_hover_layout`: Show the memory layout (size, alignment, field offsets and padding) of types on hover. Computed by ols from the resolved types, for the configured `profile` arch. This feature is experimental and the reported layout may not always match the compiler. _(Disabled by default)_
+
 - `enable_document_symbols`: Turns on outline of all your global declarations in your document. _(Enabled by default)_
 
 - `enable_fake_methods`: Turn on fake methods completion. This is currently highly experimental and requires client snippet support.
@@ -87,7 +89,13 @@ Options:
 
 - `enable_document_links`: Follow links when opening documentation. This is usually done via `<ctrl+click>` and will open the documentation in a browser (or similar). _(Enabled by default)_
 
+- `enable_completions`: Enables completion results. _(Enabled by default)_
+
 - `enable_completion_matching`: Attempt to match types and pointers when passing arguments to procedures. _(Enabled by default)_
+
+- `enable_unused_imports_reporting`: Turn on reporting of unused imported packages. _(Enabled by default)_
+
+- `enable_unused_imports_on_change`: Report unused imported packages after each document change. This can slow editing in large files. _(Disabled by default)_
 
 - `enable_inlay_hints_params`: Turn on inlay hints for (non-default) parameters.
 
@@ -105,9 +113,19 @@ Options:
 
 - `enable_checker_only_saved`: Turns on only calling the checker on the package being saved. _(Enabled by default)_
 
+- `enable_compiler_semantics`: Enables compiler semantics for reporting type information. This is currently experimental and under active development. Needs an `odin` with `-export-semantics`.
+
+	- `enable_checker_on_change`: Turns on calling the checker on the package being edited once typing pauses for `checker_on_change_delay`, with the unsaved text of the open documents. Needs an `odin` with `-overlay`.
+
+	- `checker_on_change_delay`: How long typing must pause, in milliseconds, before `enable_checker_on_change` calls the checker. _(Defaults to 400)_
+
+    - `enable_fade_untaken_when_branches`: Fades the branches of `when` statements that the checker did not take. Needs an `odin` with `-export-semantics`. _(Enabled by default)_
+
 - `enable_checker_workspace_diagnostics`: Turns on running all workspace diagnostics using odin check. This is currently experimental and may cause problems. A better option is using the `checker_path` feature to explicity tell `ols` the projects that it should check. (experimental).
 
 - `enable_auto_import`: Automatically import packages that aren't in your import on completion.
+
+- `enable_auto_import_skip_hidden_paths`: Skip hidden directories when discovering packages for auto-import. _(Enabled by default)_
 
 - `enable_comp_lit_signature_help`: Provide signature help for comp lits such as when instantiating structs. Will not display correctly on some editors such as vscode.
 
@@ -119,6 +137,10 @@ Options:
   - `""` (default): no hiding, all fields are visible
   - `"file"`: hide fields when accessed from outside the declaring file 
   - `"package"`: hide fields when accessed from outside the declaring package
+
+- `enable_parser_errors`: Enable real-time diagnostics from `core:odin/parser`. _(Enabled by default)_
+
+- `enable_diagnostics`: Enable real-time diagnostics from the lsp. _(Enabled by default)_
 
 - `odin_command`: Specify the location to your Odin executable, rather than relying on the environment path.
 
@@ -182,6 +204,12 @@ Options:
 - `align_struct_fields`: Align the types of struct fields so they all start at the same column.
 
 - `align_struct_values`: Align the values of struct fields when assigning a struct value to a variable so they all start at the same column.
+
+- `align_comments`: Align trailing line comments on consecutive lines so they all start at the same column. The alignment resets on a blank line, a line without a trailing comment, or a change in indentation. Standalone comment lines and `/* */` block comments are not aligned.
+
+- `multiline_composite_literals`: When enabled, composite literals that were written across multiple lines are kept multiline.
+
+- `preserve_struct_blank_lines`: Preserve blank lines between struct fields, up to `newline_limit`.
 
 ## Features
 
