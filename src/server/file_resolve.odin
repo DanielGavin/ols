@@ -423,16 +423,11 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		append(&data.position_context.functions, data.position_context.function)
 
 		resolve_node(n.body, data)
-	case ^ast.Unroll_Range_Stmt:
-		local_scope(data, n)
-		resolve_node(n.val0, data)
-		resolve_node(n.val1, data)
-		resolve_node(n.expr, data)
-		resolve_node(n.body, data)
 	case ^ast.For_Stmt:
 		local_scope(data, n)
 		add_label(n.label, data)
 		resolve_node(n.init, data)
+		resolve_nodes(n.unroll_args, data)
 		resolve_node(n.cond, data)
 		resolve_node(n.post, data)
 		resolve_node(n.body, data)
@@ -440,6 +435,7 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		local_scope(data, n)
 		add_label(n.label, data)
 		resolve_node(n.init, data)
+		resolve_nodes(n.unroll_args, data)
 		resolve_nodes(n.vals, data)
 		resolve_node(n.expr, data)
 		resolve_node(n.body, data)
