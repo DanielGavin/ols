@@ -91,7 +91,7 @@ completion_insert_replace_with_additional_edits :: proc(t: ^testing.T) {
 		"",
 		"ff",
 		nil,
-		{{newText = "import \"core:fmt\" \n", range = {start = {line = 2}, end = {line = 2}}}},
+		{{newText = "import \"core:fmt\" \n", range = {start = {line = 1}, end = {line = 1}}}},
 	)
 }
 
@@ -6604,4 +6604,108 @@ ast_completion_using_poly_struct :: proc(t: ^testing.T) {
 	}
 
 	test.expect_completion_docs(t, &source, ".", {"String.buf: [5]byte", "String.len: int"})
+}
+
+@(test)
+completion_auto_import_without_blank_line_after_package :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+			main::proc(){
+				fm{*}
+			}
+			`,
+		packages = []test.Package{
+			{pkg = "fmt", source = `package fmt
+println :: proc(args: ..any) {}
+`},
+		},
+		collections = {"core" = "test"},
+		config      = {enable_auto_import = true},
+	}
+
+	test.expect_completion_additional_edits_applied(
+		t,
+		&source,
+		"",
+		"fmt",
+		`package test
+import "core:fmt"
+			main::proc(){
+				fm
+			}
+			`,
+	)
+}
+
+@(test)
+completion_auto_import_with_blank_line_after_package :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+			main::proc(){
+				fm{*}
+			}
+			`,
+		packages = []test.Package{
+			{pkg = "fmt", source = `package fmt
+println :: proc(args: ..any) {}
+`},
+		},
+		collections = {"core" = "test"},
+		config      = {enable_auto_import = true},
+	}
+
+	test.expect_completion_additional_edits_applied(
+		t,
+		&source,
+		"",
+		"fmt",
+		`package test
+import "core:fmt"
+
+			main::proc(){
+				fm
+			}
+			`,
+	)
+}
+
+@(test)
+completion_auto_import_with_existing_imports :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+import "core:fmt"
+
+			main::proc(){
+				lo{*}
+			}
+			`,
+		packages = []test.Package{
+			{pkg = "fmt", source = `package fmt
+println :: proc(args: ..any) {}
+`},
+			{pkg = "log", source = `package log
+info :: proc(args: ..any) {}
+`},
+		},
+		collections = {"core" = "test"},
+		config      = {enable_auto_import = true},
+	}
+
+	test.expect_completion_additional_edits_applied(
+		t,
+		&source,
+		"",
+		"log",
+		`package test
+
+import "core:log"
+import "core:fmt"
+
+			main::proc(){
+				lo
+			}
+			`,
+	)
 }

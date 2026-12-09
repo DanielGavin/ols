@@ -595,6 +595,48 @@ expect_completion_edits :: proc(
 	testing.expectf(t, false, "Expected completion label '%v' not found in %v", label, completion_list.items)
 }
 
+/*
+	Applies the additional text edits of the completion item with the given label to the
+	document and compares the result with `expected`.
+
+	These are the edits that add the missing import of an auto import completion.
+*/
+expect_completion_additional_edits_applied :: proc(
+	t: ^testing.T,
+	src: ^Source,
+	trigger_character: string,
+	label: string,
+	expected: string,
+) {
+	spall.trace(#procedure)
+
+	cursor := source_remove_cursor(src)
+
+	setup(src)
+	defer teardown(src)
+
+	completion_context := server.CompletionContext {
+		triggerCharacter = trigger_character,
+	}
+
+	completion_list, ok := server.get_completion_list(src.document, cursor, completion_context, &test_config)
+	if !ok {
+		log.error("Failed get_completion_list")
+		return
+	}
+
+	for completion in completion_list.items {
+		if completion.label != label do continue
+
+		additional_edits := completion.additionalTextEdits.([]server.TextEdit) or_else nil
+		text := apply_text_edits(additional_edits, string(src.document.text))
+		testing.expectf(t, text == expected, "\nExpected:\n%s\n\nGot:\n%s", expected, text)
+		return
+	}
+
+	testing.expectf(t, false, "Expected completion label '%v' not found in %v", label, completion_list.items)
+}
+
 expect_hover :: proc(t: ^testing.T, src: ^Source, expect_hover_string: string) {
 	spall.trace(#procedure)
 
