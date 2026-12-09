@@ -598,8 +598,6 @@ expect_completion_edits :: proc(
 /*
 	Applies the additional text edits of the completion item with the given label to the
 	document and compares the result with `expected`.
-
-	These are the edits that add the missing import of an auto import completion.
 */
 expect_completion_additional_edits_applied :: proc(
 	t: ^testing.T,

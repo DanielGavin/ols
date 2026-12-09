@@ -2379,10 +2379,9 @@ get_type_switch_completion :: proc(
 /*
 	Returns the zero indexed line where a new import statement should be inserted.
 
-	The new import ends up at the top of the import block, if the file already contains
-	imports, otherwise directly below the package declaration.
-
-	The ast positions are one indexed, while the lsp positions are zero indexed.
+	The import ends up at the top of the import block, if the file already has imports,
+	otherwise directly below the package declaration. The ast positions are one indexed,
+	while the lsp positions are zero indexed.
 */
 get_import_insert_line :: proc(ast_context: ^AstContext) -> int {
 	first_import_line := max(int)
@@ -2392,12 +2391,10 @@ get_import_insert_line :: proc(ast_context: ^AstContext) -> int {
 	}
 
 	if first_import_line != max(int) {
-		//the zero indexed line of the first import
 		return first_import_line - 1
 	}
 
-	//directly below the package declaration, the one indexed line number of the
-	//package declaration is the zero indexed line number of the line below it
+	//the one indexed line of the package declaration is the zero indexed line below it
 	return ast_context.file.pkg_decl.end.line
 }
 
@@ -2458,14 +2455,14 @@ find_most_bottom_line_number :: proc(ast_context: ^AstContext) -> int {
 	Returns the text edit that adds an import statement at the bottom of the file.
 
 	The import is anchored at the end of the last line of the file, so that the insert
-	can never land on a line that doesn't exist, which would be the case if the file
-	doesn't end with a newline.
+	never lands on a line that doesn't exist, which is the case for a file that doesn't
+	end with a newline.
 */
 get_add_import_to_bottom_edit :: proc(ast_context: ^AstContext, import_text: string) -> TextEdit {
 	most_bottom_line := find_most_bottom_line_number(ast_context)
 	most_bottom_line -= 1 //go to zero based indexing
 
-	//the package declaration is always there, so this is always a line of the file
+	//the package declaration is always there, so this is a line of the file
 	insert_line := max(most_bottom_line, ast_context.file.pkg_decl.end.line - 1)
 
 	insert_col := 0
