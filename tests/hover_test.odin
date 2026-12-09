@@ -3232,6 +3232,22 @@ ast_hover_builtin_compress_values_typed_ints_to_struct :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_hover_builtin_compress_values_proc_with_shared_return_values :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		proc_1 :: proc() -> (a, b: int, d: string) {
+			return 1, 2, "foo"
+		}
+
+		main :: proc() {
+			m{*} := compress_values(proc_1())
+		}
+	`,
+	}
+	test.expect_hover(t, &source, "test.m: struct {\n\tv0: int,\n\tv1: int,\n\tv2: string,\n}")
+}
+
+@(test)
 ast_hover_builtin_compress_values_proc_to_single_value :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
