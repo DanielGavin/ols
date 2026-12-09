@@ -2376,6 +2376,31 @@ get_type_switch_completion :: proc(
 	return is_incomplete
 }
 
+/*
+	Returns the zero indexed line where a new import statement should be inserted.
+
+	The new import ends up at the top of the import block, if the file already contains
+	imports, otherwise directly below the package declaration.
+
+	The ast positions are one indexed, while the lsp positions are zero indexed.
+*/
+get_import_insert_line :: proc(ast_context: ^AstContext) -> int {
+	first_import_line := max(int)
+
+	for import_decl in ast_context.file.imports {
+		first_import_line = min(first_import_line, import_decl.pos.line)
+	}
+
+	if first_import_line != max(int) {
+		//the zero indexed line of the first import
+		return first_import_line - 1
+	}
+
+	//directly below the package declaration, the one indexed line number of the
+	//package declaration is the zero indexed line number of the line below it
+	return ast_context.file.pkg_decl.end.line
+}
+
 get_core_insert_package_if_non_existent :: proc(ast_context: ^AstContext, pkg: string) -> (TextEdit, bool) {
 	builder := strings.builder_make(context.temp_allocator)
 
@@ -2387,11 +2412,13 @@ get_core_insert_package_if_non_existent :: proc(ast_context: ^AstContext, pkg: s
 
 	strings.write_string(&builder, fmt.tprintf("import \"core:%v\" \n", pkg))
 
+	insert_line := get_import_insert_line(ast_context)
+
 	return {
 			newText = strings.to_string(builder),
 			range = {
-				start = {line = ast_context.file.pkg_decl.end.line + 1, character = 0},
-				end = {line = ast_context.file.pkg_decl.end.line + 1, character = 0},
+				start = {line = insert_line, character = 0},
+				end = {line = insert_line, character = 0},
 			},
 		},
 		true
@@ -2456,8 +2483,6 @@ append_non_imported_packages :: proc(
 			}
 
 			if !found {
-				pkg_decl := ast_context.file.pkg_decl
-
 				import_edit : TextEdit
 
 				if config.enable_add_import_to_bottom {
@@ -2471,10 +2496,12 @@ append_non_imported_packages :: proc(
 						newText = is_import ? fmt.tprintf("import \"%v:%v\"\n", collection, pkg) : fmt.tprintf("\nimport \"%v:%v\"", collection, pkg),
 					}
 				} else {
+					insert_line := get_import_insert_line(ast_context)
+
 					import_edit = TextEdit {
 						range = {
-							start = {line = pkg_decl.end.line + 1, character = 0},
-							end = {line = pkg_decl.end.line + 1, character = 0},
+							start = {line = insert_line, character = 0},
+							end = {line = insert_line, character = 0},
 						},
 						newText = fmt.tprintf("import \"%v:%v\"\n", collection, pkg),
 					}

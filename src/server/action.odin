@@ -323,11 +323,11 @@ add_missing_imports :: proc(
 							newText = is_import ? fmt.tprintf("import \"%v:%v\"\n", collection, pkg) : fmt.tprintf("\nimport \"%v:%v\"", collection, pkg),
 						}
 					} else {
-						pkg_decl := ast_context.file.pkg_decl
+						insert_line := get_import_insert_line(ast_context)
 						import_edit = TextEdit {
 							range = {
-								start = {line = pkg_decl.end.line + 1, character = 0},
-								end = {line = pkg_decl.end.line + 1, character = 0},
+								start = {line = insert_line, character = 0},
+								end = {line = insert_line, character = 0},
 							},
 							newText = fmt.tprintf("import \"%v:%v\"\n", collection, pkg),
 						}
