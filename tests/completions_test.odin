@@ -96,6 +96,60 @@ completion_insert_replace_with_additional_edits :: proc(t: ^testing.T) {
 }
 
 @(test)
+completion_magic_array_len_ignores_following_code :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+			main :: proc() {
+				ls: [8]int
+				ls.{*}
+				fmt.println("WTF!!!")
+			}
+			`,
+	}
+
+	expected_edit := server.TextEdit {
+		newText = "len(ls)",
+		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 7}},
+	}
+
+	expected_additional_edits := []server.TextEdit {
+		{
+			newText = "",
+			range   = {start = {line = 3, character = 4}, end = {line = 3, character = 7}},
+		},
+	}
+
+	test.expect_completion_edits(t, &source, "", "len", expected_edit, expected_additional_edits)
+}
+
+@(test)
+completion_magic_array_for_ignores_following_code :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+			main :: proc() {
+				ls: [8]int
+				ls.{*}
+				fmt.println("WTF!!!")
+			}
+			`,
+	}
+
+	expected_edit := server.TextEdit {
+		newText = "for i in ls {\n\t$0 \n}",
+		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 7}},
+	}
+
+	expected_additional_edits := []server.TextEdit {
+		{
+			newText = "",
+			range   = {start = {line = 3, character = 4}, end = {line = 3, character = 7}},
+		},
+	}
+
+	test.expect_completion_edits(t, &source, "", "for", expected_edit, expected_additional_edits)
+}
+
+@(test)
 ast_simple_struct_completion :: proc(t: ^testing.T) {
 	source := test.Source {
 		main     = `package test
