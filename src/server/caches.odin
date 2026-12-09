@@ -43,10 +43,6 @@ find_all_package_aliases :: proc(config: ^common.Config) {
 			skip_hidden = config.enable_auto_import_skip_hidden_paths,
 		)
 
-		// The directory walker resolves the symlinks of the paths it returns, while the
-		// collection path may still contain symlinks itself, e.g. `ODIN_ROOT/core` being
-		// a link to the actual core library. Resolving the collection root the same way
-		// keeps the relative path of a package inside of the collection.
 		resolved_collection := ""
 		if resolved, err := filepath.abs(v, context.temp_allocator); err == nil {
 			resolved_collection = resolved
@@ -67,16 +63,6 @@ find_all_package_aliases :: proc(config: ^common.Config) {
 	}
 }
 
-/*
-	Computes the path of a package relative to the collection it belongs to.
-
-	`collection_path` is the path of the collection as it was configured and
-	`resolved_collection_path` is the same path with all of its symlinks resolved,
-	which is empty if it could not be resolved.
-
-	Returns false if the package does not live inside of the collection, as it
-	cannot be imported with a collection relative path in that case.
-*/
 relative_package_path :: proc(
 	collection_path: string,
 	resolved_collection_path: string,
@@ -100,10 +86,6 @@ relative_package_path :: proc(
 	return "", false
 }
 
-/*
-	Returns whether the given relative path points outside of the directory it is
-	relative to.
-*/
 is_escaping_relative_path :: proc(rel: string) -> bool {
 	if rel == ".." {
 		return true
