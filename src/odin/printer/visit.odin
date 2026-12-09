@@ -1161,6 +1161,10 @@ visit_stmt :: proc(
 			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
 		}
 
+		if v.unroll_args != nil && len(v.unroll_args) > 0 {
+			document = visit_unroll_prefix(p, document, v.unroll_args)
+		}
+
 		for_document := text("for")
 
 		if v.init != nil {
@@ -1196,31 +1200,6 @@ visit_stmt :: proc(
 		if !p.config.convert_do {
 			document = enforce_fit_if_do(v.body, document)
 		}
-	case ^ast.Unroll_Range_Stmt:
-		if v.label != nil {
-			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
-		}
-
-		document = cons(document, text("#unroll"))
-		document = cons_with_nopl(document, text("for"))
-
-		document = cons_with_nopl(document, visit_expr(p, v.val0))
-
-		if v.val1 != nil {
-			document = cons(document, cons_with_opl(text(","), visit_expr(p, v.val1)))
-		}
-
-		document = cons_with_nopl(document, text("in"))
-
-		document = cons_with_nopl(document, visit_expr(p, v.expr))
-
-		set_source_position(p, v.body.pos)
-		document = cons_with_nopl(document, visit_stmt(p, v.body))
-		set_source_position(p, v.body.end)
-
-		if !p.config.convert_do {
-			document = enforce_fit_if_do(v.body, document)
-		}
 	case ^ast.Range_Stmt:
 		if v.label != nil {
 			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
@@ -1228,6 +1207,10 @@ visit_stmt :: proc(
 
 		if v.reverse {
 			document = cons(document, text("#reverse"), break_with_no_newline())
+		}
+
+		if v.unroll {
+			document = visit_unroll_prefix(p, document, v.unroll_args)
 		}
 
 		range_document := text("for")
@@ -1274,10 +1257,9 @@ visit_stmt :: proc(
 				result = paren.expr
 			}
 
-			document = cons(text("return"), if_break("("), break_with(" "), visit_expr(p, result))
-
-			document = nest(document)
-			document = group(cons(document, if_break(" \\"), break_with(""), if_break(")")))
+			return_document := cons(text("return"), if_break("("), break_with(" "), visit_expr(p, result))
+			return_document = group(cons(nest(return_document), if_break(" \\"), break_with(""), if_break(")")))
+			document = cons(document, return_document)
 		} else {
 			document = cons(document, text("return"))
 
@@ -1434,6 +1416,17 @@ contains_do_in_expression :: proc(p: ^Printer, expr: ^ast.Expr) -> bool {
 	ast.walk(&visit, expr)
 
 	return found_do
+}
+
+@(private)
+visit_unroll_prefix :: proc(p: ^Printer, document: ^Document, args: []^ast.Expr) -> ^Document {
+	document := document
+	document = cons(document, text("#unroll"))
+	if len(args) > 0 {
+		document = cons(document, text("("), visit_exprs(p, args, {}), text(")"))
+	}
+	document = cons(document, break_with_no_newline())
+	return document
 }
 
 @(private)
