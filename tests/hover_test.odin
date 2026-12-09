@@ -3113,6 +3113,19 @@ ast_hover_builtin_clamp_from_proc :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_hover_builtin_clamp_from_conversion :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			x := 1.5
+			y1{*} := clamp(int(x), 0, 10)
+		}
+	`,
+	}
+	test.expect_hover(t, &source, "test.y1: int")
+}
+
+@(test)
 ast_hover_builtin_compress_untyped_ints_to_array :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test

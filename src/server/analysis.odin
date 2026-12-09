@@ -1547,7 +1547,11 @@ get_proc_return_types :: proc(
 		if call, ok := ret.derived.(^ast.Call_Expr); ok {
 			symbol := Symbol{}
 			if ok := internal_resolve_type_expression(ast_context, call.expr, &symbol); ok {
-				return get_proc_return_types(ast_context, symbol, call, true)
+				if _, is_basic_type := symbol.value.(SymbolBasicValue); is_basic_type {
+					ret = call.expr
+				} else {
+					return get_proc_return_types(ast_context, symbol, call, true)
+				}
 			}
 		}
 		append(&return_types, ret)
