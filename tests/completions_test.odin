@@ -6716,3 +6716,103 @@ import "core:fmt"
 			`,
 	)
 }
+
+@(test)
+completion_auto_import_to_bottom_without_trailing_newline :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+			main::proc(){
+				fm{*}
+			}`,
+		packages = []test.Package{
+			{pkg = "fmt", source = `package fmt
+println :: proc(args: ..any) {}
+`},
+		},
+		collections = {"core" = "test"},
+		config      = {enable_auto_import = true, enable_add_import_to_bottom = true},
+	}
+
+	test.expect_completion_additional_edits_applied(
+		t,
+		&source,
+		"",
+		"fmt",
+		`package test
+			main::proc(){
+				fm
+			}
+import "core:fmt"`,
+	)
+}
+
+@(test)
+completion_auto_import_to_bottom_with_trailing_newline :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+			main::proc(){
+				fm{*}
+			}
+`,
+		packages = []test.Package{
+			{pkg = "fmt", source = `package fmt
+println :: proc(args: ..any) {}
+`},
+		},
+		collections = {"core" = "test"},
+		config      = {enable_auto_import = true, enable_add_import_to_bottom = true},
+	}
+
+	test.expect_completion_additional_edits_applied(
+		t,
+		&source,
+		"",
+		"fmt",
+		`package test
+			main::proc(){
+				fm
+			}
+import "core:fmt"
+`,
+	)
+}
+
+@(test)
+completion_auto_import_to_bottom_after_existing_import :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+import "core:fmt"
+
+			main::proc(){
+				lo{*}
+			}
+`,
+		packages = []test.Package{
+			{pkg = "fmt", source = `package fmt
+println :: proc(args: ..any) {}
+`},
+			{pkg = "log", source = `package log
+info :: proc(args: ..any) {}
+`},
+		},
+		collections = {"core" = "test"},
+		config      = {enable_auto_import = true, enable_add_import_to_bottom = true},
+	}
+
+	test.expect_completion_additional_edits_applied(
+		t,
+		&source,
+		"",
+		"log",
+		`package test
+
+import "core:fmt"
+
+			main::proc(){
+				lo
+			}
+import "core:log"
+`,
+	)
+}

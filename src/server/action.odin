@@ -209,7 +209,7 @@ source_organize_imports :: proc(
 	insert_col := 0
 
 	if config.enable_add_import_to_bottom {
-		most_bottom_line, _ := find_most_bottom_line_number(ast_context) 
+		most_bottom_line := find_most_bottom_line_number(ast_context)
 		most_bottom_line -= 1 //go to zero based indexing
 		insert_line = max(most_bottom_line, pkg_line)
 	}
@@ -313,15 +313,7 @@ add_missing_imports :: proc(
 				if pkg == name.name {
 					import_edit: TextEdit
 					if config.enable_add_import_to_bottom {
-						most_bottom_line, is_import := find_most_bottom_line_number(ast_context)
-
-						import_edit = TextEdit {
-							range = {
-								start = {line = most_bottom_line, character = 0},
-								end = {line = most_bottom_line, character = 0},
-							},
-							newText = is_import ? fmt.tprintf("import \"%v:%v\"\n", collection, pkg) : fmt.tprintf("\nimport \"%v:%v\"", collection, pkg),
-						}
+						import_edit = get_add_import_to_bottom_edit(ast_context, fmt.tprintf("%v:%v", collection, pkg))
 					} else {
 						insert_line := get_import_insert_line(ast_context)
 						import_edit = TextEdit {

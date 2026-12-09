@@ -2435,12 +2435,10 @@ get_range_from_selection_start_to_dot :: proc(position_context: ^DocumentPositio
 }
 
 /*
-	Returns the one based indexed line of the bottom most declaration, comment or import in the file,
-	and whether that line is an import.
+	Returns the one based indexed line of the bottom most declaration, comment or import in the file.
 */
-find_most_bottom_line_number :: proc(ast_context: ^AstContext) -> (int, bool) {
+find_most_bottom_line_number :: proc(ast_context: ^AstContext) -> int {
 	most_bottom_line := 0
-	is_import := false
 	for decl in ast_context.file.decls {
 		most_bottom_line = max(decl.end.line, most_bottom_line)
 	}
@@ -2450,13 +2448,38 @@ find_most_bottom_line_number :: proc(ast_context: ^AstContext) -> (int, bool) {
 	}
 
 	for import_node in ast_context.file.imports {
-		if import_node.end.line >= most_bottom_line {
-			most_bottom_line = import_node.end.line
-			is_import = true
-		}
+		most_bottom_line = max(import_node.end.line, most_bottom_line)
 	}
 
-	return most_bottom_line, is_import
+	return most_bottom_line
+}
+
+/*
+	Returns the text edit that adds an import statement at the bottom of the file.
+
+	The import is anchored at the end of the last line of the file, so that the insert
+	can never land on a line that doesn't exist, which would be the case if the file
+	doesn't end with a newline.
+*/
+get_add_import_to_bottom_edit :: proc(ast_context: ^AstContext, import_text: string) -> TextEdit {
+	most_bottom_line := find_most_bottom_line_number(ast_context)
+	most_bottom_line -= 1 //go to zero based indexing
+
+	//the package declaration is always there, so this is always a line of the file
+	insert_line := max(most_bottom_line, ast_context.file.pkg_decl.end.line - 1)
+
+	insert_col := 0
+	if col, ok := common.get_last_column(insert_line, transmute([]u8)ast_context.file.src); ok {
+		insert_col = col
+	}
+
+	return TextEdit {
+		range = {
+			start = {line = insert_line, character = insert_col},
+			end = {line = insert_line, character = insert_col},
+		},
+		newText = fmt.tprintf("\nimport \"%v\"", import_text),
+	}
 }
 
 append_non_imported_packages :: proc(
@@ -2486,15 +2509,7 @@ append_non_imported_packages :: proc(
 				import_edit : TextEdit
 
 				if config.enable_add_import_to_bottom {
-					most_bottom_line, is_import := find_most_bottom_line_number(ast_context)
-
-					import_edit = TextEdit {
-						range = {
-							start = {line = most_bottom_line, character = 0},
-							end = {line = most_bottom_line, character = 0},
-						},
-						newText = is_import ? fmt.tprintf("import \"%v:%v\"\n", collection, pkg) : fmt.tprintf("\nimport \"%v:%v\"", collection, pkg),
-					}
+					import_edit = get_add_import_to_bottom_edit(ast_context, fmt.tprintf("%v:%v", collection, pkg))
 				} else {
 					insert_line := get_import_insert_line(ast_context)
 
