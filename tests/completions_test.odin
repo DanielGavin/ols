@@ -6559,58 +6559,54 @@ ast_completion_using_poly_struct :: proc(t: ^testing.T) {
 	test.expect_completion_docs(t, &source, ".", {"String.buf: [5]byte", "String.len: int"})
 }
 
+@(private = "file")
+__COMPLETION_MAGIC_ARRAY_SOURCE__ :: `package test
+main :: proc() {
+array: [8]int
+array.{*}
+oops := "don't touch me"
+}
+`
+
 @(test)
 completion_magic_array_len_ignores_following_code :: proc(t: ^testing.T) {
-	source := test.Source {
-		main = `package test
-			main :: proc() {
-				ls: [8]int
-				ls.{*}
-				fmt.println("WTF!!!")
-			}
-			`,
-	}
+	source := test.Source{main = __COMPLETION_MAGIC_ARRAY_SOURCE__}
 
-	expected_edit := server.TextEdit {
-		newText = "len(ls)",
-		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 7}},
-	}
-
-	expected_additional_edits := []server.TextEdit {
-		{
-			newText = "",
-			range   = {start = {line = 3, character = 4}, end = {line = 3, character = 7}},
-		},
-	}
-
-	test.expect_completion_edits(t, &source, "", "len", expected_edit, expected_additional_edits)
+	test.expect_completion_edits_applied(
+		t,
+		&source,
+		"",
+		"len",
+		`package test
+main :: proc() {
+array: [8]int
+len(array)
+oops := "don't touch me"
+}
+`,
+	)
 }
 
 @(test)
 completion_magic_array_for_ignores_following_code :: proc(t: ^testing.T) {
-	source := test.Source {
-		main = `package test
-			main :: proc() {
-				ls: [8]int
-				ls.{*}
-				fmt.println("WTF!!!")
-			}
-			`,
-	}
+	source := test.Source{main = __COMPLETION_MAGIC_ARRAY_SOURCE__}
 
-	expected_edit := server.TextEdit {
-		newText = "for i in ls {\n\t$0 \n}",
-		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 7}},
-	}
-
-	expected_additional_edits := []server.TextEdit {
-		{
-			newText = "",
-			range   = {start = {line = 3, character = 4}, end = {line = 3, character = 7}},
-		},
-	}
-
-	test.expect_completion_edits(t, &source, "", "for", expected_edit, expected_additional_edits)
+	// |$0 |, Don't delete the space after '$0'
+	test.expect_completion_edits_applied(
+		t,
+		&source,
+		"",
+		"for",
+		`package test
+main :: proc() {
+array: [8]int
+for i in array {
+	$0 
+}
+oops := "don't touch me"
+}
+`,
+	)
 }
 
 @(test)
