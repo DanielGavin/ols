@@ -6617,14 +6617,15 @@ completion_magic_array_for_ignores_following_code :: proc(t: ^testing.T) {
 completion_auto_import_without_blank_line_after_package :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
-			main::proc(){
-				fm{*}
-			}
-			`,
-		packages = []test.Package{
-			{pkg = "fmt", source = `package fmt
-println :: proc(args: ..any) {}
-`},
+main::proc(){
+	fm{*}
+}
+`,
+		packages = {
+			{
+				pkg = "fmt", source = `package fmt
+				println :: proc(args: ..any) {}`
+			},
 		},
 		collections = {"core" = "test"},
 		config      = {enable_auto_import = true},
@@ -6637,10 +6638,10 @@ println :: proc(args: ..any) {}
 		"fmt",
 		`package test
 import "core:fmt"
-			main::proc(){
-				fm
-			}
-			`,
+main::proc(){
+	fm
+}
+`,
 	)
 }
 
@@ -6649,14 +6650,15 @@ completion_auto_import_with_blank_line_after_package :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
 
-			main::proc(){
-				fm{*}
-			}
-			`,
-		packages = []test.Package{
-			{pkg = "fmt", source = `package fmt
-println :: proc(args: ..any) {}
-`},
+main::proc(){
+	fm{*}
+}
+`,
+		packages = {
+			{
+				pkg = "fmt", source = `package fmt
+				println :: proc(args: ..any) {}`
+			},
 		},
 		collections = {"core" = "test"},
 		config      = {enable_auto_import = true},
@@ -6670,10 +6672,10 @@ println :: proc(args: ..any) {}
 		`package test
 import "core:fmt"
 
-			main::proc(){
-				fm
-			}
-			`,
+main::proc(){
+	fm
+}
+`,
 	)
 }
 
@@ -6681,20 +6683,20 @@ import "core:fmt"
 completion_auto_import_with_existing_imports :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
-
 import "core:fmt"
-
-			main::proc(){
-				lo{*}
-			}
-			`,
-		packages = []test.Package{
-			{pkg = "fmt", source = `package fmt
-println :: proc(args: ..any) {}
-`},
-			{pkg = "log", source = `package log
-info :: proc(args: ..any) {}
-`},
+main::proc(){
+	lo{*}
+}
+`,
+		packages = {
+			{
+				pkg = "fmt", source = `package fmt
+				println :: proc(args: ..any) {}`
+			},
+			{
+				pkg = "log", source = `package log
+				info :: proc(args: ..any) {}`
+			},
 		},
 		collections = {"core" = "test"},
 		config      = {enable_auto_import = true},
@@ -6706,14 +6708,12 @@ info :: proc(args: ..any) {}
 		"",
 		"log",
 		`package test
-
 import "core:log"
 import "core:fmt"
-
-			main::proc(){
-				lo
-			}
-			`,
+main::proc(){
+	lo
+}
+`,
 	)
 }
 
@@ -6721,13 +6721,14 @@ import "core:fmt"
 completion_auto_import_to_bottom_without_trailing_newline :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
-			main::proc(){
-				fm{*}
-			}`,
-		packages = []test.Package{
-			{pkg = "fmt", source = `package fmt
-println :: proc(args: ..any) {}
-`},
+main::proc(){
+	fm{*}
+}`,
+		packages = {
+			{
+				pkg = "fmt", source = `package fmt
+				println :: proc(args: ..any) {}`
+			},
 		},
 		collections = {"core" = "test"},
 		config      = {enable_auto_import = true, enable_add_import_to_bottom = true},
@@ -6739,9 +6740,9 @@ println :: proc(args: ..any) {}
 		"",
 		"fmt",
 		`package test
-			main::proc(){
-				fm
-			}
+main::proc(){
+	fm
+}
 import "core:fmt"`,
 	)
 }
@@ -6750,14 +6751,15 @@ import "core:fmt"`,
 completion_auto_import_to_bottom_with_trailing_newline :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
-			main::proc(){
-				fm{*}
-			}
+main::proc(){
+	fm{*}
+}
 `,
-		packages = []test.Package{
-			{pkg = "fmt", source = `package fmt
-println :: proc(args: ..any) {}
-`},
+		packages = {
+			{
+				pkg = "fmt", source = `package fmt
+				println :: proc(args: ..any) {}`
+			},
 		},
 		collections = {"core" = "test"},
 		config      = {enable_auto_import = true, enable_add_import_to_bottom = true},
@@ -6769,9 +6771,9 @@ println :: proc(args: ..any) {}
 		"",
 		"fmt",
 		`package test
-			main::proc(){
-				fm
-			}
+main::proc(){
+	fm
+}
 import "core:fmt"
 `,
 	)
@@ -6781,20 +6783,20 @@ import "core:fmt"
 completion_auto_import_to_bottom_after_existing_import :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
-
+main::proc(){
+	lo{*}
+}
 import "core:fmt"
-
-			main::proc(){
-				lo{*}
-			}
 `,
-		packages = []test.Package{
-			{pkg = "fmt", source = `package fmt
-println :: proc(args: ..any) {}
-`},
-			{pkg = "log", source = `package log
-info :: proc(args: ..any) {}
-`},
+		packages = {
+			{
+				pkg = "fmt", source = `package fmt
+				println :: proc(args: ..any) {}`
+			},
+			{
+				pkg = "log", source = `package log
+				info :: proc(args: ..any) {}`
+			},
 		},
 		collections = {"core" = "test"},
 		config      = {enable_auto_import = true, enable_add_import_to_bottom = true},
@@ -6806,12 +6808,10 @@ info :: proc(args: ..any) {}
 		"",
 		"log",
 		`package test
-
+main::proc(){
+	lo
+}
 import "core:fmt"
-
-			main::proc(){
-				lo
-			}
 import "core:log"
 `,
 	)
