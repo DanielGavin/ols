@@ -297,7 +297,7 @@ add_missing_imports :: proc(
 		}
 		for collection, pkgs in build_cache.pkg_aliases {
 			for pkg in pkgs {
-				fullpath := path.join({config.collections[collection], pkg})
+				fullpath := path.join({config.collections[collection], pkg}, context.temp_allocator)
 				found := false
 
 				for doc_pkg in ast_context.imports {
