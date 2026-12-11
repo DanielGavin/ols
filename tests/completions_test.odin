@@ -287,6 +287,53 @@ ast_range_array :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_completion_range_over_string_variables :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s := "ABC"
+			for codepoint, index in s {
+				co{*}
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, "", {"codepoint"})
+}
+
+@(test)
+ast_completion_range_over_string_index :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s := "ABC"
+			for codepoint, index in s {
+				in{*}
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, "", {"index"})
+}
+
+@(test)
+ast_completion_range_over_string_literal_variables :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			for codepoint, index in "ABC" {
+				co{*}
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, "", {"codepoint"})
+}
+
+@(test)
 ast_completion_identifier_proc_group :: proc(t: ^testing.T) {
 
 	source := test.Source {
