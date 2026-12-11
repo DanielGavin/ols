@@ -851,7 +851,7 @@ get_locals_range_vals :: proc(
 				}
 			}
 		case SymbolUntypedValue:
-			if len(vals) == 1 {
+			if len(vals) >= 1 {
 				if ident, ok := unwrap_ident(vals[0]); ok {
 					if v.type == .String {
 						store_local(
@@ -869,14 +869,50 @@ get_locals_range_vals :: proc(
 					}
 				}
 			}
+			if len(vals) >= 2 {
+				if ident, ok := unwrap_ident(vals[1]); ok {
+					if v.type == .String {
+						store_local(
+							ast_context,
+							ident,
+							make_int_ast(ast_context, ident.pos, ident.end),
+							ident.pos.offset,
+							ident.name,
+							ast_context.non_mutable_only,
+							false,
+							{.Mutable},
+							symbol.pkg,
+							false,
+						)
+					}
+				}
+			}
 		case SymbolBasicValue:
-			if len(vals) == 1 {
+			if len(vals) >= 1 {
 				if ident, ok := unwrap_ident(vals[0]); ok {
-					if v.ident.name == "string" {
+					if v.ident.name == "string" || v.ident.name == "string16" {
 						store_local(
 							ast_context,
 							ident,
 							make_rune_ast(ast_context, ident.pos, ident.end),
+							ident.pos.offset,
+							ident.name,
+							ast_context.non_mutable_only,
+							false,
+							{.Mutable},
+							symbol.pkg,
+							false,
+						)
+					}
+				}
+			}
+			if len(vals) >= 2 {
+				if ident, ok := unwrap_ident(vals[1]); ok {
+					if v.ident.name == "string" || v.ident.name == "string16" {
+						store_local(
+							ast_context,
+							ident,
+							make_int_ast(ast_context, ident.pos, ident.end),
 							ident.pos.offset,
 							ident.name,
 							ast_context.non_mutable_only,

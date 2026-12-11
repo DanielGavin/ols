@@ -870,3 +870,42 @@ ast_goto_label :: proc(t: ^testing.T) {
 
 	test.expect_definition_locations(t, &source, {location})
 }
+
+@(test)
+ast_goto_range_over_string_variable :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s := "ABC"
+			for codepoint, index in s {
+				c := codep{*}oint
+			}
+		}
+		`,
+	}
+
+	location := common.Location {
+		range = {start = {line = 3, character = 7}, end = {line = 3, character = 16}},
+	}
+
+	test.expect_definition_locations(t, &source, {location})
+}
+
+@(test)
+ast_goto_range_over_string_literal_variable :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			for codepoint, index in "ABC" {
+				c := codep{*}oint
+			}
+		}
+		`,
+	}
+
+	location := common.Location {
+		range = {start = {line = 2, character = 7}, end = {line = 2, character = 16}},
+	}
+
+	test.expect_definition_locations(t, &source, {location})
+}

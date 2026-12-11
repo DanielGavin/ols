@@ -1759,3 +1759,45 @@ ast_references_many_fields_across_packages :: proc(t: ^testing.T) {
 
 	test.expect_reference_locations(t, &source, locations[:])
 }
+
+@(test)
+ast_reference_range_over_string_variable :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s := "ABC"
+			for codepoint, index in s {
+				c := codep{*}oint
+			}
+		}
+		`,
+	}
+
+	locations := []common.Location {
+		{range = {start = {line = 3, character = 7}, end = {line = 3, character = 16}}},
+		{range = {start = {line = 4, character = 9}, end = {line = 4, character = 18}}},
+	}
+
+	test.expect_reference_locations(t, &source, locations[:])
+}
+
+@(test)
+ast_reference_range_over_string_index :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s := "ABC"
+			for codepoint, index in s {
+				i := inde{*}x
+			}
+		}
+		`,
+	}
+
+	locations := []common.Location {
+		{range = {start = {line = 3, character = 18}, end = {line = 3, character = 23}}},
+		{range = {start = {line = 4, character = 9}, end = {line = 4, character = 14}}},
+	}
+
+	test.expect_reference_locations(t, &source, locations[:])
+}
