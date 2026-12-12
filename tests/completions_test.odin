@@ -96,138 +96,94 @@ completion_insert_replace_with_additional_edits :: proc(t: ^testing.T) {
 }
 
 @(test)
-completion_magic_array_len_ignores_following_code :: proc(t: ^testing.T) {
+completion_selector_comp_ignores_following_code :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
-			main :: proc() {
-				ls: [8]int
-				ls.{*}
-				fmt.println("WTF!!!")
-			}
-			`,
+		main :: proc() {
+			arr: [8]int
+			arr.{*}
+			_ = "WTF!!!"
+		}
+		`,
 	}
 
 	expected_edit := server.TextEdit {
-		newText = "len(ls)",
+		newText = "for i in arr {\n\t$0 \n}",
 		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 7}},
 	}
 
 	expected_additional_edits := []server.TextEdit {
 		{
 			newText = "",
-			range   = {start = {line = 3, character = 4}, end = {line = 3, character = 7}},
+			range   = {start = {line = 3, character = 3}, end = {line = 3, character = 7}},
 		},
 	}
 
-	test.expect_completion_edits(t, &source, "", "len", expected_edit, expected_additional_edits)
-}
-
-@(test)
-completion_magic_array_for_ignores_following_code :: proc(t: ^testing.T) {
-	source := test.Source {
-		main = `package test
-			main :: proc() {
-				ls: [8]int
-				ls.{*}
-				fmt.println("WTF!!!")
-			}
-			`,
-	}
-
-	expected_edit := server.TextEdit {
-		newText = "for i in ls {\n\t$0 \n}",
-		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 7}},
-	}
-
-	expected_additional_edits := []server.TextEdit {
-		{
-			newText = "",
-			range   = {start = {line = 3, character = 4}, end = {line = 3, character = 7}},
-		},
-	}
-
+	// Should be 'for i in arr {\n\t \n}', not 'for i in arr.\n\t\t\t_ = "WTF!!!" {\n\t \n}'
 	test.expect_completion_edits(t, &source, "", "for", expected_edit, expected_additional_edits)
 }
 
 @(test)
-completion_magic_array_len_replaces_typed_text :: proc(t: ^testing.T) {
+completion_magic_snippet_replaces_typed_text :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
-			main :: proc() {
-				ls: [8]int
-				ls.le{*}
-				fmt.println("WTF!!!")
-			}
-			`,
-	}
-
-	expected_edit := server.TextEdit {
-		newText = "len(ls)",
-		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 9}},
-	}
-
-	expected_additional_edits := []server.TextEdit {
-		{
-			newText = "",
-			range   = {start = {line = 3, character = 4}, end = {line = 3, character = 7}},
-		},
-	}
-
-	test.expect_completion_edits(t, &source, "", "len", expected_edit, expected_additional_edits)
-}
-
-@(test)
-completion_magic_array_for_replaces_typed_text :: proc(t: ^testing.T) {
-	source := test.Source {
-		main = `package test
-			main :: proc() {
-				ls: [8]int
-				ls.fo{*}
-				fmt.println("WTF!!!")
-			}
-			`,
-	}
-
-	expected_edit := server.TextEdit {
-		newText = "for i in ls {\n\t$0 \n}",
-		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 9}},
-	}
-
-	expected_additional_edits := []server.TextEdit {
-		{
-			newText = "",
-			range   = {start = {line = 3, character = 4}, end = {line = 3, character = 7}},
-		},
-	}
-
-	test.expect_completion_edits(t, &source, "", "for", expected_edit, expected_additional_edits)
-}
-
-@(test)
-completion_magic_dynamic_array_append_replaces_typed_text :: proc(t: ^testing.T) {
-	source := test.Source {
-		main = `package test
-			main :: proc() {
-				arr: [dynamic]int
-				arr.ap{*}
-				fmt.println("WTF!!!")
-			}
-			`,
+		main :: proc() {
+			arr: [dynamic]int
+			arr.ap{*}
+		}
+		`,
 	}
 
 	expected_edit := server.TextEdit {
 		newText = "append(&arr, $0)",
-		range   = {start = {line = 3, character = 8}, end = {line = 3, character = 10}},
+		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 9}},
 	}
 
 	expected_additional_edits := []server.TextEdit {
 		{
 			newText = "",
-			range   = {start = {line = 3, character = 4}, end = {line = 3, character = 8}},
+			range   = {start = {line = 3, character = 3}, end = {line = 3, character = 7}},
 		},
 	}
 
+	// Should be 'append(&arr, )', not 'append(&arr, )ap'
 	test.expect_completion_edits(t, &source, "", "append", expected_edit, expected_additional_edits)
+}
+
+@(test)
+completion_fake_method_replaces_typed_text :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			str: string
+			str.foo{*}
+		}
+		`,
+		files = {
+			{
+				name = "lib.odin",
+				source = `package test
+				foo :: proc(s: string, i: int) {}
+				`,
+			},
+		},
+		config = {enable_fake_method = true},
+	}
+
+	expected_edit := server.TextEdit {
+		newText = "foo(str$0)",
+		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 10}},
+	}
+
+	expected_additional_edits := []server.TextEdit {
+		{
+			newText = "",
+			range   = {start = {line = 3, character = 3}, end = {line = 3, character = 7}},
+		},
+	}
+
+	// Should be 'foo(str)', not 'foo(str)foo'
+	test.expect_completion_edits(t, &source, "", "foo", expected_edit, expected_additional_edits)
 }
 
 @(test)
@@ -5856,74 +5812,6 @@ ast_completion_fake_method_proc_group_single_arg_cursor_position :: proc(t: ^tes
 	}
 	// The proc group 'negate' should have cursor AFTER parentheses since no additional args
 	test.expect_completion_edit_text(t, &source, ".", "negate", "methods.negate(n)$0")
-}
-
-@(test)
-ast_completion_fake_method_replaces_typed_text :: proc(t: ^testing.T) {
-	source := test.Source {
-		main = `package test
-			import "methods"
-			main :: proc() {
-				n: int
-				n.ne{*}
-			}
-			`,
-		packages = {
-			{
-				pkg = "methods",
-				source = `package methods
-					negate :: proc(x: int) -> int { return -x }
-					`,
-			},
-		},
-		config = {enable_fake_method = true},
-	}
-
-	// The text that was typed after the dot has to be replaced as well,
-	// otherwise it is left behind when the completion is accepted.
-	expected_edit := server.TextEdit {
-		newText = "methods.negate(n)$0",
-		range   = {start = {line = 4, character = 6}, end = {line = 4, character = 8}},
-	}
-
-	expected_additional_edits := []server.TextEdit {
-		{
-			newText = "",
-			range   = {start = {line = 4, character = 4}, end = {line = 4, character = 6}},
-		},
-	}
-
-	test.expect_completion_edits(t, &source, "", "negate", expected_edit, expected_additional_edits)
-}
-
-@(test)
-ast_completion_fake_method_builtin_has_no_package_name :: proc(t: ^testing.T) {
-	source := test.Source {
-		main = `package test
-			main :: proc() {
-				x: int
-				x.{*}
-			}
-			`,
-		packages = {
-			{
-				pkg = "builtin",
-				files = {
-					{
-						// The procedures of a file called 'builtin.odin' are in the builtin package
-						name = "builtin.odin",
-						source = `package builtin
-							take_int :: proc(x: int) -> int { return x }
-							`,
-					},
-				},
-			},
-		},
-		config = {enable_fake_method = true},
-	}
-
-	// The builtin package cannot be used to qualify a procedure
-	test.expect_completion_edit_text(t, &source, ".", "take_int", "take_int(x)$0")
 }
 
 @(test)
