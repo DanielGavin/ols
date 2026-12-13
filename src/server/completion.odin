@@ -340,6 +340,10 @@ convert_completion_results :: proc(
 			continue
 		}
 
+		if .CompletionHidden in result.symbol.flags && result.symbol.uri != ast_context.uri {
+			continue
+		}
+
 		if len(config.completion_exclude_attributes) > 0 {
 			if symbol_has_attributes(result.symbol, config.completion_exclude_attributes) {
 				continue
