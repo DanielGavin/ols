@@ -99,7 +99,7 @@ get_objc_block_target_proc_type :: proc(
 			receiver_expr := selector.expr
 			qualifier := ""
 			if ident, ok := selector.expr.derived.(^ast.Ident); ok {
-				if local, ok := get_local(ast_context^, ident^); ok {
+				if local, ok := get_local(ast_context, ident^); ok {
 					qualifier = get_objc_block_import_qualifier(ast_context, local.initializer)
 					if local.type_expr != nil {
 						receiver_expr = local.type_expr

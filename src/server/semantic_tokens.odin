@@ -118,6 +118,7 @@ SemanticTokensResponseParams :: struct {
 
 SemanticTokenBuilder :: struct {
 	current_start: int,
+	first_start:   int,
 	tokens:        [dynamic]SemanticToken,
 	symbols:       SymbolAndNodeMap,
 	src:           string,
@@ -135,36 +136,18 @@ get_semantic_tokens :: proc(
 ) -> []SemanticToken {
 	spall.trace(#procedure, document.fullpath)
 
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-	)
-	ast_context.current_package = ast_context.document_package
-
-	builder: SemanticTokenBuilder = {
-		tokens  = make([dynamic]SemanticToken, 0, 2000, context.temp_allocator),
-		symbols = symbols,
-		src     = ast_context.file.src,
-	}
-
+	semantics: ^Semantics_File
 	sync.mutex_guard(&semantics_store.mutex)
 	if common.config.enable_compiler_semantics {
-		builder.semantics = semantics_file_of(document)
+		semantics = semantics_file_of(document)
 	}
 
-	margin := 20
-
-	for decl in document.ast.decls {
-		//Look for declarations that overlap with range
-		if range.start.line - margin <= decl.end.line && decl.pos.line <= range.end.line + margin {
-			visit_node(decl, &builder)
-		}
+	decls := make([]AnalysisDecl, len(document.ast.decls), context.temp_allocator)
+	for decl, i in document.ast.decls {
+		decls[i] = analysis_decl_tokens(decl, document.ast.src, 0, 1, symbols, semantics, context.temp_allocator)
 	}
 
-	return builder.tokens[:]
+	return analysis_semantic_tokens_merge(document, decls, range, context.temp_allocator)
 }
 
 write_semantic_at_pos :: proc(
@@ -174,6 +157,9 @@ write_semantic_at_pos :: proc(
 	type: SemanticTokenTypes,
 	modifiers: SemanticTokenModifiers = {},
 ) {
+	if builder.first_start < 0 {
+		builder.first_start = pos
+	}
 	position := common.get_relative_token_position(pos, transmute([]u8)builder.src, builder.current_start)
 	append(
 		&builder.tokens,
@@ -265,7 +251,7 @@ visit_node :: proc(node: ^ast.Node, builder: ^SemanticTokenBuilder) {
 			}
 		}
 
-		visit_nodes(n.unroll_args, builder)
+		visit_nodes(range_unroll_args(n), builder)
 		visit_node(n.expr, builder)
 		visit_node(n.body, builder)
 	case ^ast.If_Stmt:
@@ -279,7 +265,7 @@ visit_node :: proc(node: ^ast.Node, builder: ^SemanticTokenBuilder) {
 	case ^ast.For_Stmt:
 		visit_node(n.init, builder)
 		visit_node(n.cond, builder)
-		visit_nodes(n.unroll_args, builder)
+		visit_nodes(for_unroll_args(n), builder)
 		visit_node(n.post, builder)
 		visit_node(n.body, builder)
 	case ^ast.Switch_Stmt:

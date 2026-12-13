@@ -166,7 +166,7 @@ get_objc_block_capture_name :: proc(expr: ^ast.Expr, fallback_index: int) -> str
 
 get_objc_block_capture_type :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> string {
 	if ident, ok := expr.derived.(^ast.Ident); ok {
-		if local, ok := get_local(ast_context^, ident^); ok {
+		if local, ok := get_local(ast_context, ident^); ok {
 			type_expr := local.type_expr
 			if type_expr == nil {
 				type_expr = local.rhs

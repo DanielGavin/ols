@@ -98,16 +98,9 @@ unmarshal :: proc(json_value: json.Value, v: any, allocator: mem.Allocator) -> j
 
 		case ^runtime.Type_Info_Enum:
 			for name, i in variant.names {
-
-				lower_name := strings.to_lower(name, allocator)
-				lower_j := strings.to_lower(string(j), allocator)
-
-				if lower_name == lower_j {
+				if strings.equal_fold(name, j) {
 					mem.copy(v.data, &variant.values[i], size_of(variant.base))
 				}
-
-				delete(lower_name, allocator)
-				delete(lower_j, allocator)
 			}
 		}
 	case json.Integer:

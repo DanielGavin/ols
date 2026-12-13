@@ -1,8 +1,11 @@
 package common
 
+import "base:runtime"
+
 import "core:fmt"
 import "core:mem"
 import "core:path/filepath"
+import "core:path/slashpath"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
@@ -36,17 +39,42 @@ create_uri :: proc(path: string, allocator: mem.Allocator) -> Uri {
 
 	spall.trace(#procedure, path)
 
+	when ODIN_OS == .Windows && !ODIN_TEST {
+		URI_PREFIX :: "file:///"
+	} else {
+		URI_PREFIX :: "file://"
+	}
+
+	// Most paths need neither separator replacement nor percent encoding, so the uri is just a prefixed copy
+	needs_slow_path := false
+	for i in 0 ..< len(path) {
+		char := path[i]
+		if char > 127 || char == ':' || char == ' ' || char == '%' || char == '\\' {
+			needs_slow_path = true
+			break
+		}
+	}
+
+	if !needs_slow_path {
+		buffer := make([]u8, len(URI_PREFIX) + len(path), allocator)
+		copy(buffer, URI_PREFIX)
+		copy(buffer[len(URI_PREFIX):], path)
+
+		uri: Uri
+		uri.uri = string(buffer)
+		when ODIN_OS == .Windows {
+			uri.path = uri_to_path(uri.uri, allocator)
+		} else {
+			uri.path = strings.clone(path, allocator)
+		}
+		return uri
+	}
+
 	path_forward, _ := filepath.replace_separators(path, '/', context.temp_allocator)
 
 	builder := strings.builder_make(allocator)
 
-	//bad
-	when ODIN_OS == .Windows && !ODIN_TEST {
-		strings.write_string(&builder, "file:///")
-	} else {
-		strings.write_string(&builder, "file://")
-	}
-
+	strings.write_string(&builder, URI_PREFIX)
 	strings.write_string(&builder, encode_percent(path_forward, context.temp_allocator))
 
 	uri: Uri
@@ -56,6 +84,61 @@ create_uri :: proc(path: string, allocator: mem.Allocator) -> Uri {
 	uri.path = uri_to_path(uri.uri, allocator)
 
 	return uri
+}
+
+File_Info :: struct {
+	path: string,
+	uri:  string,
+	// directory of the file, which is how packages are named
+	pkg:  string,
+}
+
+FILE_INFO_RECENT_COUNT :: 16
+
+@(thread_local)
+file_info_table: map[string]^File_Info
+@(thread_local)
+file_info_recent: [FILE_INFO_RECENT_COUNT]^File_Info
+
+// Interned uri and package of a file path. The result lives for the rest of the program, so the
+// resolver can hand out these strings without building them again for every symbol.
+file_info :: proc(path: string) -> ^File_Info {
+	slot := (uintptr(raw_data(path)) >> 4 ~ uintptr(len(path))) % FILE_INFO_RECENT_COUNT
+
+	recent := file_info_recent[slot]
+	if recent != nil && recent.path == path {
+		return recent
+	}
+
+	if info, found := file_info_table[path]; found {
+		file_info_recent[slot] = info
+		return info
+	}
+
+	allocator := runtime.heap_allocator()
+	if file_info_table == nil {
+		file_info_table = make(map[string]^File_Info, 256, allocator)
+	}
+
+	info := new(File_Info, allocator)
+	info.path = strings.clone(path, allocator)
+	info.uri = create_uri(path, allocator).uri
+
+	slashed, _ := filepath.replace_separators(path, '/', context.temp_allocator)
+	info.pkg = slashpath.dir(slashed, allocator)
+
+	file_info_table[info.path] = info
+	file_info_recent[slot] = info
+
+	return info
+}
+
+file_uri :: proc(path: string) -> string {
+	return file_info(path).uri
+}
+
+file_package :: proc(path: string) -> string {
+	return file_info(path).pkg
 }
 
 uri_to_path :: proc(uri: string, allocator: mem.Allocator) -> string {

@@ -158,7 +158,8 @@ collect_methods :: proc(
 			continue
 		}
 
-		for &symbol in symbols {
+		for symbol_pointer in symbols {
+			symbol := symbol_pointer^
 			if should_skip_private_symbol(symbol, ast_context.current_package, ast_context.uri) {
 				continue
 			}

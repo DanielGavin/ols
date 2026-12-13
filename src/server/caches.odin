@@ -2,6 +2,8 @@ package server
 
 import "src:common"
 
+import "base:runtime"
+
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -17,7 +19,13 @@ PackageCacheInfo :: struct {
 }
 
 @(thread_local)
-build_cache: BuildCache
+build_cache: ^BuildCache
+
+build_cache_ensure :: proc() {
+	if build_cache == nil {
+		build_cache = new(BuildCache, runtime.heap_allocator())
+	}
+}
 
 
 clear_all_package_aliases :: proc() {

@@ -235,7 +235,7 @@ try_resolve_proc_group_overload :: proc(
 		if resolved.name != "" {
 			if global, ok := ast_context.globals[resolved.name]; ok {
 				resolved.range = common.get_token_range(global.name_expr, ast_context.file.src)
-				resolved.uri = common.create_uri(global.name_expr.pos.file, ast_context.allocator).uri
+				resolved.uri = common.file_uri(global.name_expr.pos.file)
 			} else if indexed_symbol, ok := lookup(resolved.name, resolved.pkg, ast_context.fullpath); ok {
 				resolved.range = indexed_symbol.range
 				resolved.uri = indexed_symbol.uri

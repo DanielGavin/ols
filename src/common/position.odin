@@ -68,6 +68,17 @@ get_relative_token_position :: proc(offset: int, document_text: []u8, current_st
 	position: Position
 
 	for i + start_index < offset {
+		if i < len(data) && data[i] < utf8.RUNE_SELF {
+			if data[i] == '\n' {
+				position.character = 0
+				position.line += 1
+			} else {
+				position.character += 1
+			}
+			i += 1
+			continue
+		}
+
 		r, w := utf8.decode_rune(data[i:])
 
 		if r == '\n' { 	//\r?
@@ -231,6 +242,16 @@ get_character_offset_u16_to_u8 :: proc(character_offset: int, document_text: []u
 	utf16_idx := 0
 
 	for utf16_idx < character_offset {
+		if utf8_idx < len(document_text) && document_text[utf8_idx] < utf8.RUNE_SELF {
+			char := document_text[utf8_idx]
+			if char == '\n' || char == '\r' {
+				return utf8_idx
+			}
+			utf16_idx += 1
+			utf8_idx += 1
+			continue
+		}
+
 		r, w := utf8.decode_rune(document_text[utf8_idx:])
 
 		if r == '\n' || r == '\r' {
@@ -254,6 +275,16 @@ get_character_offset_u8_to_u16 :: proc(character_offset: int, document_text: []u
 	utf16_idx := 0
 
 	for utf8_idx < character_offset {
+		if utf8_idx < len(document_text) && document_text[utf8_idx] < utf8.RUNE_SELF {
+			char := document_text[utf8_idx]
+			if char == '\n' || char == '\r' {
+				return utf16_idx
+			}
+			utf16_idx += 1
+			utf8_idx += 1
+			continue
+		}
+
 		r, w := utf8.decode_rune(document_text[utf8_idx:])
 
 		if r == '\n' || r == '\r' {

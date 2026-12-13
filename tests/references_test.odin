@@ -1801,3 +1801,29 @@ ast_reference_range_over_string_index :: proc(t: ^testing.T) {
 
 	test.expect_reference_locations(t, &source, locations[:])
 }
+
+
+@(test)
+references_word_boundary_ignores_longer_identifiers :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Boundary_Probe :: struct {}
+		Boundary_Probe_Extra :: struct {}
+
+		main :: proc() {
+			a := Boundary_Probe{*}{}
+			b := Boundary_Probe_Extra{}
+			_, _ = a, b
+		}
+		`,
+	}
+
+	test.expect_reference_locations(
+		t,
+		&source,
+		{
+			{range = {start = {line = 1, character = 2}, end = {line = 1, character = 16}}},
+			{range = {start = {line = 5, character = 8}, end = {line = 5, character = 22}}},
+		},
+	)
+}

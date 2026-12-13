@@ -66,6 +66,7 @@ store_local :: proc(
 	initializer: ^ast.Expr = nil,
 ) {
 	local_group := get_local_group(ast_context)
+	ast_context.local_names_seen[name] = {}
 	local_stack := &local_group[name]
 
 	if local_stack == nil {
@@ -104,7 +105,7 @@ store_label :: proc(ast_context: ^AstContext, label: ^ast.Expr) {
 }
 
 add_local_group :: proc(ast_context: ^AstContext) {
-	append(&ast_context.locals, make(LocalGroup, 100, ast_context.allocator))
+	append(&ast_context.locals, make(LocalGroup, 0, ast_context.allocator))
 }
 
 pop_local_group :: proc(ast_context: ^AstContext) {
@@ -118,7 +119,11 @@ get_local_group :: proc(ast_context: ^AstContext) -> ^LocalGroup {
 	return &ast_context.locals[len(ast_context.locals) - 1]
 }
 
-get_local :: proc(ast_context: AstContext, ident: ast.Ident) -> (DocumentLocal, bool) {
+get_local :: proc(ast_context: ^AstContext, ident: ast.Ident) -> (DocumentLocal, bool) {
+	if ident.name not_in ast_context.local_names_seen {
+		return {}, false
+	}
+
 	#reverse for locals in ast_context.locals {
 		local_stack := locals[ident.name] or_continue
 
@@ -567,9 +572,7 @@ get_locals_stmt :: proc(
 	case ^ast.Using_Stmt:
 		get_locals_using_stmt(v^, ast_context)
 	case ^ast.When_Stmt:
-		when_expr_map := make_when_expr_map()
-		register_when_consts_from_globals(&when_expr_map, ast_context.globals)
-		if stmt, ok := get_when_block_stmt(v, when_expr_map); ok {
+		if stmt, ok := get_when_block_stmt(v, when_expr_map_get(ast_context)); ok {
 			get_locals_block_stmt(file, stmt, ast_context, document_position, true)
 		}
 	case ^ast.Case_Clause:

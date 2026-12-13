@@ -1,11 +1,51 @@
 package server
 
+import "base:runtime"
+
 import "core:strings"
 import "core:fmt"
 import "core:odin/ast"
+import "core:odin/tokenizer"
 
 import "src:common"
 import "src:spall"
+
+InlayHintProc :: struct {
+	depth:   int,
+	results: []^ast.Field,
+}
+
+InlayHintCollector :: struct {
+	document:    ^Document,
+	symbols:     SymbolAndNodeMap,
+	config:      ^common.Config,
+	hints:       [dynamic]AnalysisHint,
+	depth:       int,
+	procs:       [dynamic]InlayHintProc,
+	src:         string,
+	origin:      int,
+	base_line:   int,
+	allocator:   runtime.Allocator,
+}
+
+inlay_hint_add :: proc(data: ^InlayHintCollector, pos: tokenizer.Pos, kind: InlayHintKind, label: string) {
+	append(
+		&data.hints,
+		AnalysisHint {
+			offset = pos.offset - data.origin,
+			line_offset = pos.line - data.base_line,
+			column_delta = pos.column - (pos.offset - analysis_line_start(data.src, pos.offset) + 1),
+			kind = kind,
+			label = strings.clone(label, data.allocator),
+		},
+	)
+}
+
+inlay_hint_end_pos :: proc(node: ^ast.Node) -> tokenizer.Pos {
+	end_pos := node.end
+	end_pos.offset -= 1
+	return end_pos
+}
 
 get_inlay_hints :: proc(
 	document: ^Document,
@@ -18,47 +58,46 @@ get_inlay_hints :: proc(
 ) {
 	spall.trace(#procedure, document.fullpath)
 
-	Visitor_Data :: struct {
-		document: ^Document,
-		range:    common.Range,
-		symbols:  SymbolAndNodeMap,
-		config:   ^common.Config,
-		hints:    [dynamic]InlayHint,
-		depth:    int,
-		procs:    [dynamic]Proc_Data,
+	decls := make([]AnalysisDecl, len(document.ast.decls), context.temp_allocator)
+	for decl, i in document.ast.decls {
+		decls[i].hints = inlay_hints_collect_decl(document, decl, symbols, config, 0, 1, context.temp_allocator)
 	}
 
-	Proc_Data :: struct {
-		depth:   int,
-		results: []^ast.Field,
-	}
+	return analysis_inlay_hints_merge(document, decls, context.temp_allocator), true
+}
 
-	data := Visitor_Data{
-		document = document,
-		range    = range,
-		symbols  = symbols,
-		config   = config,
-		procs    = make([dynamic]Proc_Data, context.temp_allocator),
-		hints    = make([dynamic]InlayHint, context.temp_allocator),
+// Collects the hints of one top-level declaration. Positions are kept relative to origin, see AnalysisHint.
+inlay_hints_collect_decl :: proc(
+	document: ^Document,
+	decl: ^ast.Node,
+	symbols: SymbolAndNodeMap,
+	config: ^common.Config,
+	origin: int,
+	base_line: int,
+	allocator: runtime.Allocator,
+) -> []AnalysisHint {
+	data := InlayHintCollector {
+		document  = document,
+		symbols   = symbols,
+		config    = config,
+		procs     = make([dynamic]InlayHintProc, context.temp_allocator),
+		hints     = make([dynamic]AnalysisHint, 0, 8, allocator),
+		src       = document.ast.src,
+		origin    = origin,
+		base_line = base_line,
+		allocator = allocator,
 	}
-
 	visitor := ast.Visitor{
 		data  = &data,
 		visit = proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
 
-			data := (^Visitor_Data)(visitor.data)
+			data := (^InlayHintCollector)(visitor.data)
 
 			if node == nil {
 				if len(data.procs) > 0 && data.depth == data.procs[len(data.procs)-1].depth {
 					pop(&data.procs)
 				}
 				data.depth -= 1
-				return nil
-			}
-
-			margin := 20 // skip nodes outside the range
-			if data.range.start.line - margin > node.end.line &&
-			   data.range.end.line   + margin < node.pos.line {
 				return nil
 			}
 
@@ -71,10 +110,6 @@ get_inlay_hints :: proc(
 
 			return visitor
 		},
-	}
-
-	for decl in document.ast.decls {
-		ast.walk(&visitor, decl)
 	}
 
 	expr_name :: proc (node: ^ast.Node) -> (name: string, ok: bool) {
@@ -215,13 +250,12 @@ get_inlay_hints :: proc(
 	/*
 		Adds inlay hints for inferred variable and constant declarations.
 	*/
-	add_variable_type_hints :: proc(node: ^ast.Node, data: ^Visitor_Data) -> (ok: bool) {
+	add_variable_type_hints :: proc(node: ^ast.Node, data: ^InlayHintCollector) -> (ok: bool) {
 		if !data.config.enable_inlay_hints_variable_types do return
 
 		decl := node.derived.(^ast.Value_Decl) or_return
 		if decl.type != nil || len(decl.values) == 0 do return
 
-		src := string(data.document.text)
 		for name, i in decl.names {
 			ident := name.derived.(^ast.Ident) or_continue
 			if ident.name == "_" do continue
@@ -235,15 +269,14 @@ get_inlay_hints :: proc(
 				initializer = decl.values[i]
 			}
 			type_name := inferred_type_name(
-				symbol_and_node.symbol,
+				symbol_and_node.symbol^,
 				data.document.fullpath,
 				initializer,
 			)
 			if type_name == "" do continue
 
-			range := common.get_token_range(name^, src)
 			hint_text := fmt.tprintf(": %s", type_name)
-			append(&data.hints, InlayHint{range.end, .Type, hint_text})
+			inlay_hint_add(data, inlay_hint_end_pos(name), .Type, hint_text)
 		}
 
 		return true
@@ -254,7 +287,7 @@ get_inlay_hints :: proc(
 	*/
 	add_param_hints :: proc (
 		node: ^ast.Node,
-		data: ^Visitor_Data,
+		data: ^InlayHintCollector,
 	) -> (ok: bool) {
 
 		if !data.config.enable_inlay_hints_params &&
@@ -263,9 +296,6 @@ get_inlay_hints :: proc(
 		}
 
 		call := node.derived.(^ast.Call_Expr) or_return
-
-		src := string(data.document.text)
-		end_pos := common.token_pos_to_position(call.close, src)
 
 		selector, is_selector_call := call.expr.derived.(^ast.Selector_Expr)
 		is_selector_call &&= selector.op.kind == .Arrow_Right
@@ -317,10 +347,9 @@ get_inlay_hints :: proc(
 
 				// Add combined param name hint
 				if data.config.enable_inlay_hints_params && strings.builder_len(hint_text_sb) > 0 {
-					range := common.get_token_range(arg, src)
 					strings.write_string(&hint_text_sb, " = ")
 					hint_text := strings.to_string(hint_text_sb)
-					append(&data.hints, InlayHint{range.start, .Parameter, hint_text})
+					inlay_hint_add(data, arg.pos, .Parameter, hint_text)
 				}
 
 				continue positional
@@ -344,9 +373,8 @@ get_inlay_hints :: proc(
 
 				// Add param name hint (skip idents with same name as param)
 				if label_has_name && (!arg_has_name || arg_name != label_name) {
-					range := common.get_token_range(arg, src)
 					hint_text := fmt.tprintf("%v = ", label_name)
-					append(&data.hints, InlayHint{range.start, .Parameter, hint_text})
+					inlay_hint_add(data, arg.pos, .Parameter, hint_text)
 				}
 			}
 
@@ -379,9 +407,8 @@ get_inlay_hints :: proc(
 			// Add param name hint
 			if arg_idx > init_arg_idx && data.config.enable_inlay_hints_params {
 				if label_name, label_has_name := expr_name(param.names[0]); label_has_name {
-					range := common.get_token_range(call.args[init_arg_idx], src)
 					hint_text := fmt.tprintf("%v = ", label_name)
-					append(&data.hints, InlayHint{range.start, .Parameter, hint_text})
+					inlay_hint_add(data, call.args[init_arg_idx].pos, .Parameter, hint_text)
 				}
 			}
 
@@ -434,7 +461,7 @@ get_inlay_hints :: proc(
 					// Add default param hint
 					value := node_to_string(param.default_value)
 					hint_text := fmt.tprintf("%s%v = %v", needs_leading_comma ? ", " : "", label_name, value)
-					append(&data.hints, InlayHint{end_pos, .Parameter, hint_text})
+					inlay_hint_add(data, call.close, .Parameter, hint_text)
 
 					added_default_hint = true
 				}
@@ -449,7 +476,7 @@ get_inlay_hints :: proc(
 	*/
 	add_return_hints :: proc (
 		node: ^ast.Node,
-		data: ^Visitor_Data,
+		data: ^InlayHintCollector,
 	) -> (ok: bool) {
 
 		if !data.config.enable_inlay_hints_implicit_return do return
@@ -460,7 +487,7 @@ get_inlay_hints :: proc(
 		#partial switch v in node.derived {
 		case ^ast.Proc_Lit:
 			results := v.type.results.list if v.type != nil && v.type.results != nil else {}
-			append(&data.procs, Proc_Data{data.depth, results})
+			append(&data.procs, InlayHintProc{data.depth, results})
 			return
 
 		case ^ast.Return_Stmt:
@@ -501,8 +528,7 @@ get_inlay_hints :: proc(
 			}
 		}
 
-		range := common.get_token_range(return_node^, string(data.document.text))
-		append(&data.hints, InlayHint{range.end, .Parameter, strings.to_string(sb)})
+		inlay_hint_add(data, inlay_hint_end_pos(return_node), .Parameter, strings.to_string(sb))
 
 		return true
 	}
@@ -513,7 +539,7 @@ get_inlay_hints :: proc(
 	*/
 	add_result_hints :: proc (
 		node: ^ast.Node,
-		data: ^Visitor_Data,
+		data: ^InlayHintCollector,
 	) -> (ok: bool) {
 
 		if !data.config.enable_inlay_hints_optional_result do return
@@ -548,11 +574,12 @@ get_inlay_hints :: proc(
 
 		// a, b[[, _]] := foo()
 		last := lhs[len(lhs)-1]
-		range := common.get_token_range(last^, string(data.document.text))
-		append(&data.hints, InlayHint{range.end, .Parameter, ", _"})
+		inlay_hint_add(data, inlay_hint_end_pos(last), .Parameter, ", _")
 
 		return true
 	}
 
-	return data.hints[:], true
+	ast.walk(&visitor, decl)
+
+	return data.hints[:]
 }

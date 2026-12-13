@@ -1161,8 +1161,8 @@ visit_stmt :: proc(
 			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
 		}
 
-		if v.unroll_args != nil && len(v.unroll_args) > 0 {
-			document = visit_unroll_prefix(p, document, v.unroll_args)
+		if unroll_args := for_unroll_args(v); len(unroll_args) > 0 {
+			document = visit_unroll_prefix(p, document, unroll_args)
 		}
 
 		for_document := text("for")
@@ -1209,8 +1209,8 @@ visit_stmt :: proc(
 			document = cons(document, text("#reverse"), break_with_no_newline())
 		}
 
-		if v.unroll {
-			document = visit_unroll_prefix(p, document, v.unroll_args)
+		if unroll_args, unroll := range_unroll_args(v); unroll {
+			document = visit_unroll_prefix(p, document, unroll_args)
 		}
 
 		range_document := text("for")

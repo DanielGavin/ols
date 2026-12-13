@@ -123,6 +123,15 @@ register_when_consts_from_globals :: proc(when_expr_map: ^map[string]When_Expr, 
 	}
 }
 
+when_expr_map_get :: proc(ast_context: ^AstContext) -> map[string]When_Expr {
+	if !ast_context.when_expr_map_ready {
+		ast_context.when_expr_map = make_when_expr_map()
+		register_when_consts_from_globals(&ast_context.when_expr_map, ast_context.globals)
+		ast_context.when_expr_map_ready = true
+	}
+	return ast_context.when_expr_map
+}
+
 resolve_when_ident :: proc(when_expr_map: map[string]When_Expr, ident: string) -> (When_Expr, bool) {
 	switch ident {
 	case "ODIN_OS":

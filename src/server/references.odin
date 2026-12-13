@@ -3,7 +3,7 @@ package server
 import "base:runtime"
 
 import "core:log"
-import "core:mem"
+import "core:mem/virtual"
 import "core:odin/ast"
 import "core:odin/parser"
 import "core:os"
@@ -237,6 +237,220 @@ get_target_name :: proc(position_context: ^DocumentPositionContext, resolve_flag
 	return ""
 }
 
+// Where a top-level declaration's source starts, attributes included. A declaration runs up to the next one.
+@(private = "file")
+decl_region_start :: proc(decl: ^ast.Node) -> int {
+	start := decl.pos.offset
+
+	attributes: []^ast.Attribute
+	#partial switch node in decl.derived {
+	case ^ast.Value_Decl:
+		attributes = node.attributes[:]
+	case ^ast.Import_Decl:
+		attributes = node.attributes[:]
+	case ^ast.Foreign_Block_Decl:
+		attributes = node.attributes[:]
+	case ^ast.Foreign_Import_Decl:
+		attributes = node.attributes[:]
+	}
+
+	for attribute in attributes {
+		start = min(start, attribute.pos.offset)
+	}
+	return start
+}
+
+// Start of each top-level declaration's source region. ok is false when the starts are not in order.
+references_decl_starts :: proc(file: ^ast.File) -> (starts: []int, ok: bool) {
+	starts = make([]int, len(file.decls), context.temp_allocator)
+	for decl, i in file.decls {
+		starts[i] = decl_region_start(decl)
+		if i > 0 && starts[i] < starts[i - 1] {
+			return nil, false
+		}
+	}
+	return starts, true
+}
+
+// Marks the top-level declarations that must be resolved for target_name, or only the one that
+// contains local_offset when it is given. Returns nil when every declaration has to be resolved.
+references_decls_needed :: proc(file: ^ast.File, target_name: string, local_offset: int) -> []bool {
+	starts, ok := references_decl_starts(file)
+	if !ok {
+		return nil
+	}
+	decl_count := len(starts)
+	needed := make([]bool, decl_count, context.temp_allocator)
+
+	if local_offset >= 0 {
+		decl_idx := -1
+		for start, i in starts {
+			if start > local_offset {
+				break
+			}
+			decl_idx = i
+		}
+		if decl_idx >= 0 {
+			needed[decl_idx] = true
+			return needed
+		}
+	}
+
+	if !target_name_is_word(target_name) {
+		return nil
+	}
+
+	decl_idx := -1
+	occurrence := text_word_next(file.src, target_name, 0)
+	for occurrence >= 0 {
+		for decl_idx + 1 < decl_count && starts[decl_idx + 1] <= occurrence {
+			decl_idx += 1
+		}
+		if decl_idx >= 0 {
+			needed[decl_idx] = true
+		}
+		occurrence = text_word_next(file.src, target_name, occurrence + 1)
+	}
+	return needed
+}
+
+// For each top-level declaration, the sorted unique word hashes of its source. Built once per parsed
+// workspace document, so that repeated requests do not scan the source again. Nil when unusable.
+references_decl_word_hashes :: proc(file: ^ast.File, allocator: runtime.Allocator) -> [][]u32 {
+	starts, ok := references_decl_starts(file)
+	if !ok {
+		return nil
+	}
+
+	result := make([][]u32, len(starts), allocator)
+	hashes := make([dynamic]u32, context.temp_allocator)
+	for start, i in starts {
+		end := len(file.src)
+		if i + 1 < len(starts) {
+			end = starts[i + 1]
+		}
+
+		clear(&hashes)
+		text_word_hashes_append(file.src[start:end], &hashes)
+		slice.sort(hashes[:])
+		result[i] = sorted_unique_hashes_clone(hashes[:], allocator)
+	}
+	return result
+}
+
+// Which declarations of a parsed workspace document can mention target_name. Nil means all of them.
+workspace_document_decls_needed :: proc(entry: ^Workspace_Document, target_name: string) -> []bool {
+	if entry.decl_words == nil || !target_name_is_word(target_name) {
+		return nil
+	}
+
+	hash := word_hash(target_name)
+	needed := make([]bool, len(entry.decl_words), context.temp_allocator)
+	for words, i in entry.decl_words {
+		_, found := slice.binary_search(words, hash)
+		needed[i] = found
+	}
+	return needed
+}
+
+// Declarations resolved by one task. A document is split into several tasks so that a large file
+// does not keep one worker busy while the others wait.
+REFERENCE_CHUNK_DECLS :: 8
+
+Reference_Task :: struct {
+	task:                Pool_Task,
+	document:            ^Document,
+	symbol:              Symbol,
+	resolve_flag:        ResolveReferenceFlag,
+	target_name:         string,
+	include_declaration: bool,
+	needed_decls:        []bool, // nil when every declaration is needed
+	first_decl:          int,
+	end_decl:            int,
+	locations:           [dynamic]common.Location,
+}
+
+reference_task_run :: proc(task: ^Pool_Task) {
+	reference := cast(^Reference_Task)task
+	clear(&reference.locations)
+
+	chunk_decls := make([]bool, len(reference.document.ast.decls), context.temp_allocator)
+	for i in reference.first_decl ..< reference.end_decl {
+		chunk_decls[i] = reference.needed_decls == nil || reference.needed_decls[i]
+	}
+
+	symbols_and_nodes := resolve_entire_file_for_references(
+		reference.document,
+		context.temp_allocator,
+		reference.resolve_flag,
+		reference.target_name,
+		chunk_decls,
+	)
+	references_append_matches(
+		&reference.locations,
+		symbols_and_nodes,
+		reference.symbol,
+		reference.document.ast.src,
+		reference.include_declaration,
+	)
+}
+
+// Adds the tasks that resolve the declarations of document that may mention the target.
+reference_tasks_add :: proc(
+	tasks: ^[dynamic]^Reference_Task,
+	document: ^Document,
+	needed_decls: []bool,
+	symbol: Symbol,
+	resolve_flag: ResolveReferenceFlag,
+	target_name: string,
+	include_declaration: bool,
+) {
+	decl_count := len(document.ast.decls)
+	first := 0
+	chosen := 0
+	for i in 0 ..< decl_count {
+		if needed_decls != nil && !needed_decls[i] {
+			continue
+		}
+
+		chosen += 1
+		if chosen == REFERENCE_CHUNK_DECLS {
+			reference_tasks_append(tasks, document, needed_decls, first, i + 1, symbol, resolve_flag, target_name, include_declaration)
+			first = i + 1
+			chosen = 0
+		}
+	}
+	if chosen > 0 {
+		reference_tasks_append(tasks, document, needed_decls, first, decl_count, symbol, resolve_flag, target_name, include_declaration)
+	}
+}
+
+@(private = "file")
+reference_tasks_append :: proc(
+	tasks: ^[dynamic]^Reference_Task,
+	document: ^Document,
+	needed_decls: []bool,
+	first_decl: int,
+	end_decl: int,
+	symbol: Symbol,
+	resolve_flag: ResolveReferenceFlag,
+	target_name: string,
+	include_declaration: bool,
+) {
+	reference := new(Reference_Task, context.temp_allocator)
+	reference.task.run = reference_task_run
+	reference.document = document
+	reference.symbol = symbol
+	reference.resolve_flag = resolve_flag
+	reference.target_name = target_name
+	reference.include_declaration = include_declaration
+	reference.needed_decls = needed_decls
+	reference.first_decl = first_decl
+	reference.end_decl = end_decl
+	reference.locations = make([dynamic]common.Location, runtime.heap_allocator())
+	append(tasks, reference)
+}
+
 resolve_references :: proc(
 	document: ^Document,
 	ast_context: ^AstContext,
@@ -250,7 +464,8 @@ resolve_references :: proc(
 	spall.trace(#procedure, document.fullpath)
 
 	locations := make([dynamic]common.Location, 0, ast_context.allocator)
-	fullpaths := make([dynamic]string, 0, ast_context.allocator)
+
+	cursor_offset := position_context.position
 
 	symbol, resolve_flag, ok := prepare_references(document, ast_context, position_context)
 	if !ok {
@@ -258,157 +473,102 @@ resolve_references :: proc(
 	}
 
 	target_name := get_target_name(position_context, resolve_flag)
-	symbols_and_nodes := resolve_entire_file_for_references(document, ast_context.allocator, resolve_flag, target_name)
 
-	for k, v in symbols_and_nodes {
-		if strings.equal_fold(v.symbol.uri, symbol.uri) && v.symbol.range == symbol.range {
-			node_uri := common.create_uri(v.node.pos.file, ast_context.allocator)
-			range := common.get_token_range(v.node^, ast_context.file.src)
-
-			if !include_declaration && v.symbol.range == range && strings.equal_fold(node_uri.uri, symbol.uri) {
-				// This is the declaration and so we skip it
-				continue
-			}
-
-			//We don't have to have the `.` with, otherwise it renames the dot.
-			if _, ok := v.node.derived.(^ast.Implicit_Selector_Expr); ok {
-				range.start.character += 1
-			}
-
-			location := common.Location {
-				range = range,
-				uri   = strings.clone(node_uri.uri, ast_context.allocator),
-			}
-
-			append(&locations, location)
-		}
+	local_offset := -1
+	if .Local in symbol.flags {
+		local_offset = cursor_offset
 	}
+	needed_decls := references_decls_needed(&document.ast, target_name, local_offset)
+	symbols_and_nodes := resolve_entire_file_for_references(
+		document,
+		ast_context.allocator,
+		resolve_flag,
+		target_name,
+		needed_decls,
+	)
+	references_append_matches(&locations, symbols_and_nodes, symbol, ast_context.file.src, include_declaration)
 
 	if .Local in symbol.flags || current_file_only {
 		return locations[:], true
 	}
 
-	when !ODIN_TEST {
-	for workspace in common.config.workspace_folders {
-		uri, _ := common.parse_uri(workspace.uri, context.temp_allocator)
-		common.search_for_odin_files(uri.path, document.fullpath, dir_blacklist, &fullpaths)
-	}
-	}
-
 	reset_ast_context(ast_context)
 
+	search := workspace_search_collect(document.fullpath)
+	defer clear_index_cache()
 
-	arena: runtime.Arena
-	_ = runtime.arena_init(&arena, mem.Megabyte * 40, context.allocator)
-	defer runtime.arena_destroy(&arena)
-
-	for fullpath in slice.unique(fullpaths[:]) {
-
-		context.allocator = runtime.arena_allocator(&arena)
-		defer runtime.arena_free_all(&arena)
-
-		fullpath := fullpath
-		when ODIN_OS == .Windows {
-			path := common.get_case_sensitive_path(fullpath, context.temp_allocator)
-			fullpath, _ = filepath.replace_separators(path, '/', context.allocator)
-		}
-		dir := filepath.dir(fullpath)
-		base := filepath.base(dir)
-
-		data, err := os.read_entire_file(fullpath, context.allocator)
-
-		if err != nil {
-			log.errorf("failed to read entire file for indexing %v: %v", fullpath, err)
+	// Open documents and the cached files that may mention the target are resolved in one batch, in
+	// parallel. The results are merged in the order they were found in.
+	reference_tasks := make([dynamic]^Reference_Task, context.temp_allocator)
+	for open_document in search.documents {
+		if target_name_is_word(target_name) && !text_has_word(open_document.ast.src, target_name) {
 			continue
 		}
-
-		if target_name != "" && !strings.contains(string(data), target_name) {
+		if !references_document_in_pkg(open_document, symbol.pkg) {
 			continue
 		}
+		needed_decls := references_decls_needed(&open_document.ast, target_name, -1)
+		reference_tasks_add(&reference_tasks, open_document, needed_decls, symbol, resolve_flag, target_name, include_declaration)
+	}
 
-		p := parser.Parser {
-			flags = {.Optional_Semicolons},
+	candidates := make([dynamic]^Workspace_File, context.temp_allocator)
+	for file in search.files {
+		if workspace_file_may_reference(file, target_name, symbol.pkg) {
+			append(&candidates, file)
 		}
-		if !is_ols_builtin_file(fullpath) {
-			p.err = log_error_handler
-			p.warn = log_warning_handler
-		}
+	}
+	workspace_documents_prepare(candidates[:])
 
-		pkg := new(ast.Package)
-		pkg.kind = .Normal
-		pkg.fullpath = fullpath
-		pkg.name = base
-
-		if base == "runtime" {
-			pkg.kind = .Runtime
-		}
-
-		file := ast.File {
-			fullpath = fullpath,
-			src      = string(data),
-			pkg      = pkg,
-		}
-
-		ok := parse_file(&p, &file)
-
-		if !ok {
-			if !is_ols_builtin_file(fullpath) {
-				log.errorf("error in parse file for indexing %v", fullpath)
-			}
+	for file in candidates {
+		entry := file.document
+		if entry == nil || !references_document_in_pkg(&entry.document, symbol.pkg) {
 			continue
 		}
+		needed_decls := workspace_document_decls_needed(entry, target_name)
+		reference_tasks_add(&reference_tasks, &entry.document, needed_decls, symbol, resolve_flag, target_name, include_declaration)
+	}
 
-		uri := common.create_uri(fullpath, context.allocator)
+	pool_tasks := make([dynamic]^Pool_Task, 0, len(reference_tasks), context.temp_allocator)
+	for reference in reference_tasks {
+		append(&pool_tasks, &reference.task)
+	}
+	pool_run_all(pool_tasks[:])
 
-		document := Document {
-			ast = file,
-		}
-
-		document.uri = uri
-		document.text = transmute([]u8)file.src
-		document.used_text = len(file.src)
-
-		document_setup(&document)
-
-		parse_imports(&document, &common.config)
-
-		in_pkg := false
-
-		for pkg in document.imports {
-			if pkg.name == symbol.pkg {
-				in_pkg = true
-				continue
-			}
-		}
-
-		if in_pkg || symbol.pkg == document.package_name {
-			symbols_and_nodes := resolve_entire_file_for_references(&document, context.allocator, resolve_flag, target_name)
-			for k, v in symbols_and_nodes {
-				if strings.equal_fold(v.symbol.uri, symbol.uri) && v.symbol.range == symbol.range {
-					node_uri := common.create_uri(v.node.pos.file, ast_context.allocator)
-					range := common.get_token_range(v.node^, string(document.text))
-
-					if !include_declaration &&
-					   v.symbol.range == range &&
-					   strings.equal_fold(node_uri.uri, symbol.uri) {
-						// This is the declaration and so we skip it
-						continue
-					}
-					//We don't have to have the `.` with, otherwise it renames the dot.
-					if _, ok := v.node.derived.(^ast.Implicit_Selector_Expr); ok {
-						range.start.character += 1
-					}
-					location := common.Location {
-						range = range,
-						uri   = strings.clone(node_uri.uri, ast_context.allocator),
-					}
-					append(&locations, location)
-				}
-			}
-		}
+	for reference in reference_tasks {
+		append_elems(&locations, ..reference.locations[:])
+		delete(reference.locations)
 	}
 
 	return locations[:], true
+}
+
+references_append_matches :: proc(
+	locations: ^[dynamic]common.Location,
+	symbols_and_nodes: SymbolAndNodeMap,
+	symbol: Symbol,
+	src: string,
+	include_declaration: bool,
+) {
+	for _, value in symbols_and_nodes {
+		if value.symbol.range != symbol.range || !strings.equal_fold(value.symbol.uri, symbol.uri) {
+			continue
+		}
+
+		node_uri := common.file_uri(value.node.pos.file)
+		range := common.get_token_range(value.node^, src)
+
+		if !include_declaration && value.symbol.range == range && strings.equal_fold(node_uri, symbol.uri) {
+			// This is the declaration and so we skip it
+			continue
+		}
+
+		//We don't have to have the `.` with, otherwise it renames the dot.
+		if _, ok := value.node.derived.(^ast.Implicit_Selector_Expr); ok {
+			range.start.character += 1
+		}
+
+		append(locations, common.Location{range = range, uri = node_uri})
+	}
 }
 
 get_references :: proc(

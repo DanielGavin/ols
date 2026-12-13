@@ -7,12 +7,14 @@ import "core:slice"
 import "core:fmt"
 import "core:log"
 import "core:mem"
+import "core:mem/virtual"
 import "core:odin/ast"
 import "core:odin/parser"
 import "core:odin/tokenizer"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:thread"
 import "core:time"
 
 import "src:common"
@@ -132,6 +134,11 @@ append_packages :: proc(
 		return
 	}
 
+	seen := make(map[string]struct{}, context.temp_allocator)
+	for pkg in pkgs {
+		seen[pkg] = {}
+	}
+
 	w := os.walker_create(path)
 	defer os.walker_destroy(&w)
 	for info in os.walker_walk(&w) {
@@ -144,7 +151,8 @@ append_packages :: proc(
 
 		if filepath.ext(info.name) == ".odin" {
 			dir := filepath.dir(info.fullpath)
-			if !slice.contains(pkgs[:], dir) {
+			if dir not_in seen {
+				seen[dir] = {}
 				append(pkgs, strings.clone(dir, allocator))
 			}
 		}
@@ -183,92 +191,208 @@ should_collect_file :: proc(file_tags: parser.File_Tags) -> bool {
 	return true
 }
 
-try_build_package :: proc(pkg_name: string) {
-	spall.trace(#procedure, pkg_name)
+// One source file of a package being loaded. The worker reads and parses it into its own arena;
+// the main thread collects the result in package order and then frees the arena.
+Parse_Job :: struct {
+	fullpath:     string,
+	uri:          common.Uri,
+	arena:        virtual.Arena,
+	file:         ast.File,
+	source:       []u8,
+	content_hash: u64,
+	read_error:   string,
+	parsed:       bool,
+	messages:     [dynamic]string,
+	done:         bool,
+}
 
-	if pkg, ok := build_cache.loaded_pkgs[pkg_name]; ok {
+Parse_Pool :: struct {
+	pool:    thread.Pool,
+	running: bool,
+}
+
+// Each thread that loads packages gets its own pool, so the test runner threads do not share one.
+@(thread_local)
+index_parse_pool: Parse_Pool
+
+// How many files per thread a batch parses ahead of the collection.
+PARSE_WINDOW_PER_THREAD :: 2
+
+parse_pool_start :: proc() {
+	if index_parse_pool.running {
 		return
 	}
-	defer clear_index_cache()
+	thread_count := max(1, min(os.get_processor_core_count(), 16))
+	thread.pool_init(&index_parse_pool.pool, runtime.heap_allocator(), thread_count)
+	thread.pool_start(&index_parse_pool.pool)
+	index_parse_pool.running = true
+}
 
-	spall.trace(#procedure, pkg_name)
+parse_job_log_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {
+	job := cast(^Parse_Job)context.user_ptr
+	append(&job.messages, fmt.aprintf("%v %v %v", pos, msg, args, allocator = context.allocator))
+}
 
-	matches, err := filepath.glob(fmt.tprintf("%v/*.odin", pkg_name), context.temp_allocator)
+// Runs on a worker thread. It must not touch the index or the thread local caches.
+parse_job_run :: proc(job: ^Parse_Job) {
+	data, read_err := os.read_entire_file(job.fullpath, runtime.heap_allocator())
+	if read_err != nil {
+		job.read_error = fmt.aprintf("%v", read_err)
+		return
+	}
+	job.source = data
+	job.content_hash = file_content_hash(string(data))
 
-	if err != nil && err != .Not_Exist {
-		log.errorf("Failed to glob %v for indexing package: %v", pkg_name, err)
+	_ = virtual.arena_init_growing(&job.arena, PARSE_ARENA_BLOCK_SIZE)
+	arena_allocator := virtual.arena_allocator(&job.arena)
+
+	context.allocator = arena_allocator
+	context.user_ptr = job
+
+	p := parser.Parser {
+		flags = {.Optional_Semicolons},
+	}
+	if !is_ols_builtin_file(job.fullpath) {
+		p.err = parse_job_log_handler
+		p.warn = parse_job_log_handler
+	}
+
+	dir := filepath.base(filepath.dir(job.fullpath))
+
+	pkg := new(ast.Package)
+	pkg.kind = .Normal
+	pkg.fullpath = job.uri.path
+	pkg.name = dir
+
+	if dir == "runtime" || strings.contains(job.fullpath, "base/runtime") {
+		pkg.kind = .Runtime
+	}
+
+	job.file = ast.File {
+		fullpath = job.uri.path,
+		src      = string(data),
+		pkg      = pkg,
+	}
+
+	job.parsed = parse_file(&p, &job.file)
+}
+
+parse_job_task :: proc(task: thread.Task) {
+	job := cast(^Parse_Job)task.data
+	parse_job_run(job)
+}
+
+// Collects a parsed file into the index on the main thread, then frees its arena.
+parse_job_collect :: proc(job: ^Parse_Job) {
+	for message in job.messages {
+		log.warn(message)
+	}
+
+	if job.read_error != "" {
+		log.errorf("failed to read entire file for indexing %v: %v", job.fullpath, job.read_error)
+		delete(job.read_error)
+	} else if !job.parsed {
+		if !is_ols_builtin_file(job.fullpath) {
+			log.errorf("error in parse file for indexing %v", job.fullpath)
+		}
+	} else {
+		collect_symbols(&indexer.index.collection, job.file, job.uri.uri)
+		indexed_file_set_hash(&indexer.index.collection, job.uri.uri, job.content_hash)
+	}
+
+	virtual.arena_destroy(&job.arena)
+	delete(job.source, runtime.heap_allocator())
+}
+
+// Loads the packages that are not loaded yet. Files are read and parsed on the thread pool,
+// a bounded window ahead of the collection, which runs in package order on this thread.
+try_build_packages :: proc(pkg_names: []string) {
+	spall.trace(#procedure)
+
+	if pool_task_current != nil {
+		pool_task_note_missing_packages(pkg_names)
 		return
 	}
 
-	arena: runtime.Arena
-	result := runtime.arena_init(&arena, mem.Megabyte * 40, context.allocator)
-	defer runtime.arena_destroy(&arena)
+	batch_names := make(map[string]struct{}, context.temp_allocator)
+	jobs := make([dynamic]^Parse_Job, context.temp_allocator)
 
-	{
-		context.allocator = runtime.arena_allocator(&arena)
+	for pkg_name in pkg_names {
+		if pkg_name in build_cache.loaded_pkgs || pkg_name in batch_names {
+			continue
+		}
+
+		matches, err := filepath.glob(fmt.tprintf("%v/*.odin", pkg_name), context.temp_allocator)
+		if err != nil && err != .Not_Exist {
+			log.errorf("Failed to glob %v for indexing package: %v", pkg_name, err)
+			continue
+		}
+		batch_names[pkg_name] = {}
 
 		for fullpath in matches {
 			if skip_file(filepath.base(fullpath)) {
 				continue
 			}
 
-			data, err := os.read_entire_file(fullpath, context.allocator)
-
-			if err != nil {
-				log.errorf("failed to read entire file for indexing %v: %v", fullpath, err)
-				continue
-			}
-
-			p := parser.Parser {
-				flags = {.Optional_Semicolons},
-			}
-			if !is_ols_builtin_file(fullpath) {
-				p.err = log_error_handler
-				p.warn = log_warning_handler
-			}
-
-			dir := filepath.base(filepath.dir(fullpath))
-			uri := common.create_uri(fullpath, context.allocator)
-
-			pkg := new(ast.Package)
-			pkg.kind = .Normal
-			pkg.fullpath = uri.path
-			pkg.name = dir
-
-			if dir == "runtime" || strings.contains(fullpath, "base/runtime") {
-				pkg.kind = .Runtime
-			}
-
-			file := ast.File {
-				fullpath = uri.path,
-				src      = string(data),
-				pkg      = pkg,
-			}
-
-			ok := parse_file(&p, &file)
-
-			if !ok {
-				if !is_ols_builtin_file(fullpath) {
-					log.errorf("error in parse file for indexing %v", fullpath)
-				}
-				continue
-			}
-
-			collect_symbols(&indexer.index.collection, file, uri.uri)
-
-			runtime.arena_free_all(&arena)
+			job := new(Parse_Job, context.temp_allocator)
+			job.fullpath = fullpath
+			job.uri = common.create_uri(fullpath, context.temp_allocator)
+			append(&jobs, job)
 		}
 	}
 
-	build_cache.loaded_pkgs[strings.clone(pkg_name, indexer.index.collection.allocator)] = PackageCacheInfo {
-		timestamp = time.now(),
+	if len(jobs) > 1 {
+		parse_pool_start()
+		collect_parse_jobs_parallel(jobs[:])
+	} else {
+		for job in jobs {
+			parse_job_run(job)
+			parse_job_collect(job)
+		}
+	}
+
+	for pkg_name in batch_names {
+		build_cache.loaded_pkgs[strings.clone(pkg_name, indexer.index.collection.allocator)] = PackageCacheInfo {
+			timestamp = time.now(),
+		}
 	}
 }
 
-remove_index_file :: proc(uri: common.Uri) -> common.Error {
-	ok: bool
-	defer clear_index_cache()
+collect_parse_jobs_parallel :: proc(jobs: []^Parse_Job) {
+	window := PARSE_WINDOW_PER_THREAD * len(index_parse_pool.pool.threads)
 
+	submitted := 0
+	for collected := 0; collected < len(jobs); collected += 1 {
+		for submitted < len(jobs) && submitted - collected < window {
+			thread.pool_add_task(&index_parse_pool.pool, runtime.heap_allocator(), parse_job_task, jobs[submitted], submitted)
+			submitted += 1
+		}
+
+		for !jobs[collected].done {
+			for {
+				task, got_task := thread.pool_pop_done(&index_parse_pool.pool)
+				if !got_task {
+					break
+				}
+				finished := cast(^Parse_Job)task.data
+				finished.done = true
+			}
+			if !jobs[collected].done {
+				time.sleep(20 * time.Microsecond)
+			}
+		}
+
+		parse_job_collect(jobs[collected])
+	}
+}
+
+try_build_package :: proc(pkg_name: string) {
+	spall.trace(#procedure, pkg_name)
+
+	try_build_packages({pkg_name})
+}
+
+remove_index_file :: proc(uri: common.Uri) -> common.Error {
 	fullpath := uri.path
 
 	when ODIN_OS == .Windows {
@@ -277,35 +401,25 @@ remove_index_file :: proc(uri: common.Uri) -> common.Error {
 
 	corrected_uri := common.create_uri(fullpath, context.temp_allocator)
 	invalidate_document_symbol_caches()
-
-	for k, &v in indexer.index.collection.packages {
-		for k2, v2 in v.symbols {
-			if strings.equal_fold(corrected_uri.uri, v2.uri) {
-				free_symbol(v2, indexer.index.collection.allocator)
-				delete_key(&v.symbols, k2)
-			}
-		}
-
-		for method, &symbols in v.methods {
-			for i := len(symbols) - 1; i >= 0; i -= 1 {
-				#no_bounds_check symbol := symbols[i]
-				if strings.equal_fold(corrected_uri.uri, symbol.uri) {
-					unordered_remove(&symbols, i)
-				}
-			}
-		}
-	}
-
+	indexed_file_remove(&indexer.index.collection, corrected_uri.uri)
 	return .None
 }
 
 index_file :: proc(uri: common.Uri, text: string) -> common.Error {
-	ok: bool
-	defer clear_index_cache()
-
 	spall.trace(#procedure, uri.path)
 
 	fullpath := uri.path
+
+	when ODIN_OS == .Windows {
+		correct := common.get_case_sensitive_path(fullpath, context.temp_allocator)
+		fullpath, _ = filepath.replace_separators(correct, '/', context.temp_allocator)
+	}
+
+	corrected_uri := common.create_uri(fullpath, context.temp_allocator)
+	content_hash := file_content_hash(text)
+	if indexed, found := indexer.index.collection.files[corrected_uri.uri]; found && indexed.content_hash == content_hash {
+		return .None
+	}
 
 	p := parser.Parser {
 		flags = {.Optional_Semicolons},
@@ -313,11 +427,6 @@ index_file :: proc(uri: common.Uri, text: string) -> common.Error {
 	if !is_ols_builtin_file(fullpath) {
 		p.err = log_error_handler
 		p.warn = log_warning_handler
-	}
-
-	when ODIN_OS == .Windows {
-		correct := common.get_case_sensitive_path(fullpath, context.temp_allocator)
-		fullpath, _ = filepath.replace_separators(correct, '/', context.temp_allocator)
 	}
 
 	dir := filepath.base(filepath.dir(fullpath))
@@ -344,36 +453,21 @@ index_file :: proc(uri: common.Uri, text: string) -> common.Error {
 		return .None
 	}
 
-	corrected_uri := common.create_uri(fullpath, context.temp_allocator)
 	invalidate_document_symbol_caches()
-
-	for k, &v in indexer.index.collection.packages {
-		for k2, v2 in v.symbols {
-			if corrected_uri.uri == v2.uri {
-				free_symbol(v2, indexer.index.collection.allocator)
-				delete_key(&v.symbols, k2)
-			}
-		}
-
-		for method, &symbols in v.methods {
-			for i := len(symbols) - 1; i >= 0; i -= 1 {
-				#no_bounds_check symbol := symbols[i]
-				if corrected_uri.uri == symbol.uri {
-					unordered_remove(&symbols, i)
-				}
-			}
-		}
-	}
+	indexed_file_remove(&indexer.index.collection, corrected_uri.uri)
 
 	if ret := collect_symbols(&indexer.index.collection, file, corrected_uri.uri); ret != .None {
 		log.errorf("failed to collect symbols on save %v", ret)
 	}
+	indexed_file_set_hash(&indexer.index.collection, corrected_uri.uri, content_hash)
 
 	return .None
 }
 
 
 setup_index :: proc(builtin_path: string) {
+	indexer_ensure()
+	build_cache_ensure()
 	build_cache.loaded_pkgs = make(map[string]PackageCacheInfo, 50)
 	symbol_collection := make_symbol_collection(&common.config)
 	indexer.index = make_memory_index(symbol_collection)
@@ -389,7 +483,6 @@ free_index :: proc() {
 	}
 	delete(build_cache.loaded_pkgs)
 	delete_symbol_collection(indexer.index.collection)
-	memory_index_clear_cache(&indexer.index)
 	build_cache.pkg_aliases = {}
 }
 
@@ -400,3 +493,4 @@ log_error_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {
 log_warning_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {
 	log.warnf("%v %v %v", pos, msg, args)
 }
+

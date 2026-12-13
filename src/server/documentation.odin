@@ -623,12 +623,15 @@ write_struct_hover :: proc(sb: ^strings.Builder, ast_context: ^AstContext, v: Sy
 	}
 
 	longest_type_len := 0
-	type_names := make([dynamic]string, 0, len(v.types), ast_context.allocator)
-	for t in v.types {
-		type_name := node_to_string(t)
-		append(&type_names, type_name)
-		if len(type_name) > longest_type_len {
-			longest_type_len = len(type_name)
+	type_names: [dynamic]string
+	if len(v.bit_sizes) > 0 {
+		type_names = make([dynamic]string, 0, len(v.types), ast_context.allocator)
+		for t in v.types {
+			type_name := node_to_string(t)
+			append(&type_names, type_name)
+			if len(type_name) > longest_type_len {
+				longest_type_len = len(type_name)
+			}
 		}
 	}
 

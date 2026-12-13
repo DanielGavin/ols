@@ -102,12 +102,7 @@ find_unused_imports :: proc(document: ^Document, allocator := context.temp_alloc
 		return nil
 	}
 
-	symbols := resolve_entire_file(document)
-
-	pkgs := make(map[string]struct{}, context.temp_allocator)
-	for _, v in symbols {
-		pkgs[v.symbol.pkg] = {}
-	}
+	pkgs := document_used_packages(document)
 
 	unused := make([dynamic]Package, allocator)
 	for imp in document.imports {

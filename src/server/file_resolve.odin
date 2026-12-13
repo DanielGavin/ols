@@ -2,6 +2,7 @@ package server
 
 import "base:runtime"
 import "core:odin/ast"
+import "core:mem"
 import "core:odin/tokenizer"
 import "core:strings"
 
@@ -65,7 +66,6 @@ resolve_entire_file_internal :: proc(
 		return symbols, true
 	}
 
-	cancelled := false
 	ast_context := make_ast_context(
 		document.ast,
 		document.imports,
@@ -82,37 +82,85 @@ resolve_entire_file_internal :: proc(
 
 	ast_context.current_package = ast_context.document_package
 
-	symbols = make(SymbolAndNodeMap, 10000, allocator)
+	symbols = make(SymbolAndNodeMap, len(document.text) / 16 + 64, allocator)
 
 	for decl in document.ast.decls {
-		resolve_decl(
-			&position_context,
-			&ast_context,
-			document,
-			decl,
-			&symbols,
-			flag = .None,
-			save_unresolved = true,
-			target_name = "",
-			should_cancel = should_cancel,
-			cancelled = &cancelled,
-		)
-		if cancelled {
+		if !resolve_document_decl(&position_context, &ast_context, document, decl, &symbols, should_cancel) {
 			return nil, false
 		}
-		clear(&ast_context.locals)
 	}
 
 	document.symbols = symbols
 	return symbols, true
 }
 
+// Each top-level declaration resolves as if it were the only one in the file. Otherwise the procedures, labels and
+// usings seen by earlier declarations leak into later ones, and a declaration's results depend on its neighbours.
+resolve_decl_reset :: proc(position_context: ^DocumentPositionContext, ast_context: ^AstContext) {
+	functions := position_context.functions
+	calls := position_context.calls
+	selector_calls := position_context.selector_calls
+	clear(&functions)
+	clear(&calls)
+	clear(&selector_calls)
+	position_context^ = {}
+	position_context.functions = functions
+	position_context.calls = calls
+	position_context.selector_calls = selector_calls
+
+	clear(&ast_context.locals)
+	add_local_group(ast_context)
+	clear(&ast_context.usings)
+	clear(&ast_context.labels)
+	clear(&ast_context.local_names_seen)
+	clear(&ast_context.generic_recursion_map)
+	clear(&ast_context.call_expr_recursion_cache)
+	ast_context.call = nil
+	ast_context.value_decl = nil
+	ast_context.non_mutable_only = false
+	ast_context.overloading = false
+	ast_context.resolving_locals = false
+	ast_context.resolve_specific_overload = false
+	ast_context.deferred_count = 0
+	ast_context.current_package = ast_context.document_package
+	ast_context.use_locals = true
+	ast_context.use_usings = true
+	ast_context.use_imports = true
+}
+
+resolve_document_decl :: proc(
+	position_context: ^DocumentPositionContext,
+	ast_context: ^AstContext,
+	document: ^Document,
+	decl: ^ast.Node,
+	symbols: ^SymbolAndNodeMap,
+	should_cancel: ResolveCancelProc,
+) -> bool {
+	resolve_decl_reset(position_context, ast_context)
+
+	cancelled := false
+	resolve_decl(
+		position_context,
+		ast_context,
+		document,
+		decl,
+		symbols,
+		flag = .None,
+		save_unresolved = true,
+		target_name = "",
+		should_cancel = should_cancel,
+		cancelled = &cancelled,
+	)
+	return !cancelled
+}
+
 // Should only be called when resolving references
 resolve_entire_file_for_references :: proc(
-	document:    ^Document,
-	allocator:   runtime.Allocator,
-	flag:        ResolveReferenceFlag,
-	target_name: string,
+	document:     ^Document,
+	allocator:    runtime.Allocator,
+	flag:         ResolveReferenceFlag,
+	target_name:  string,
+	needed_decls: []bool,
 ) -> (symbols: SymbolAndNodeMap) {
 	spall.trace(#procedure, document.fullpath)
 
@@ -132,9 +180,13 @@ resolve_entire_file_for_references :: proc(
 
 	ast_context.current_package = ast_context.document_package
 
-	symbols = make(SymbolAndNodeMap, 10000, allocator)
+	symbols = make(SymbolAndNodeMap, 16, allocator)
 
-	for decl in document.ast.decls {
+	for decl, i in document.ast.decls {
+		if needed_decls != nil && !needed_decls[i] {
+			continue
+		}
+
 		resolve_decl(
 			&position_context,
 			&ast_context,
@@ -292,18 +344,12 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		if data.flag != .None {
 			if data.target_name == "" || n.name == data.target_name {
 				if symbol, ok := resolve_location_identifier(data.ast_context, n^); ok {
-					data.symbols[cast(uintptr)node] = SymbolAndNode {
-						node   = n,
-						symbol = symbol,
-					}
+					symbols_store(data, cast(uintptr)node, n, symbol)
 				}
 			}
 		} else {
 			if symbol, ok := resolve_type_identifier(data.ast_context, n^); ok {
-				data.symbols[cast(uintptr)node] = SymbolAndNode {
-					node   = n,
-					symbol = symbol,
-				}
+				symbols_store(data, cast(uintptr)node, n, symbol)
 			}
 		}
 	case ^ast.Selector_Call_Expr:
@@ -323,10 +369,7 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		data.position_context.position = n.pos.offset
 		if data.target_name == "" || n.field.name == data.target_name {
 			if symbol, ok := resolve_location_implicit_selector(data.ast_context, data.position_context, n); ok {
-				data.symbols[cast(uintptr)node] = SymbolAndNode {
-					node   = n,
-					symbol = symbol,
-				}
+				symbols_store(data, cast(uintptr)node, n, symbol)
 			}
 		}
 	case ^ast.Selector_Expr:
@@ -338,15 +381,9 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 			if data.target_name == "" || (n.field != nil && n.field.name == data.target_name) {
 				if symbol, ok := resolve_location_selector(data.ast_context, n); ok {
 					if data.flag != .Base {
-						data.symbols[cast(uintptr)node] = SymbolAndNode {
-							node   = n.field,
-							symbol = symbol,
-						}
+						symbols_store(data, cast(uintptr)node, n.field, symbol)
 					} else {
-						data.symbols[cast(uintptr)node] = SymbolAndNode {
-							node   = n,
-							symbol = symbol,
-						}
+						symbols_store(data, cast(uintptr)node, n, symbol)
 					}
 				}
 			}
@@ -358,20 +395,13 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 			}
 		} else {
 			if symbol, ok := resolve_type_expression(data.ast_context, &n.node); ok {
-				data.symbols[cast(uintptr)node] = SymbolAndNode {
-					node   = n,
-					symbol = symbol,
-				}
+				symbols_store(data, cast(uintptr)node, n, symbol)
 			} else if data.save_unresolved {
 				//If we failed to resolve the identifier of an selector expression, we check if the base was resolved correctly.
 				//This matters for adding unimported imports.
 				_, ok := resolve_type_expression(data.ast_context, n.expr)
 
-				data.symbols[cast(uintptr)node] = SymbolAndNode {
-					node                              = n,
-					is_unresolved                     = true,
-					is_selector_expression_unresolved = !ok,
-				}
+				symbols_store_unresolved(data, cast(uintptr)node, n, !ok)
 			}
 			resolve_node(n.expr, data)
 			old := data.ast_context.use_imports
@@ -388,19 +418,13 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 			data.position_context.position = n.pos.offset
 
 			if symbol, ok := resolve_location_comp_lit_field(data.ast_context, data.position_context); ok {
-				data.symbols[cast(uintptr)node] = SymbolAndNode {
-					node   = n.field,
-					symbol = symbol,
-				}
+				symbols_store(data, cast(uintptr)node, n.field, symbol)
 			}
 
 			resolve_node(n.value, data)
 		} else if data.flag != .None && data.position_context.call != nil {
 			if symbol, ok := resolve_location_proc_param_name(data.ast_context, data.position_context); ok {
-				data.symbols[cast(uintptr)node] = SymbolAndNode {
-					node   = n.field,
-					symbol = symbol,
-				}
+				symbols_store(data, cast(uintptr)node, n.field, symbol)
 			}
 			resolve_node(n.value, data)
 		} else {
@@ -427,7 +451,7 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		local_scope(data, n)
 		add_label(n.label, data)
 		resolve_node(n.init, data)
-		resolve_nodes(n.unroll_args, data)
+		resolve_nodes(for_unroll_args(n), data)
 		resolve_node(n.cond, data)
 		resolve_node(n.post, data)
 		resolve_node(n.body, data)
@@ -435,7 +459,7 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		local_scope(data, n)
 		add_label(n.label, data)
 		resolve_node(n.init, data)
-		resolve_nodes(n.unroll_args, data)
+		resolve_nodes(range_unroll_args(n), data)
 		resolve_nodes(n.vals, data)
 		resolve_node(n.expr, data)
 		resolve_node(n.body, data)
@@ -657,16 +681,18 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		if data.flag != .None {
 			for field in n.fields.list {
 				for name in field.names {
-					data.symbols[cast(uintptr)name] = SymbolAndNode {
-						node = name,
-						symbol = Symbol {
+					symbols_store(
+						data,
+						cast(uintptr)name,
+						name,
+						Symbol {
 							range = common.get_token_range(name, string(data.document.text)),
 							uri = strings.clone(
-								common.create_uri(field.pos.file, data.ast_context.allocator).uri,
+								common.file_uri(field.pos.file),
 								data.ast_context.allocator,
 							),
 						},
-					}
+					)
 				}
 			}
 		}
@@ -684,42 +710,39 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 
 		if data.flag != .None {
 			for field in n.fields {
-				data.symbols[cast(uintptr)field] = SymbolAndNode {
-					node = field,
-					symbol = Symbol {
+				symbols_store(
+					data,
+					cast(uintptr)field,
+					field,
+					Symbol {
 						range = common.get_token_range(field, string(data.document.text)),
-						uri = strings.clone(
-							common.create_uri(field.pos.file, data.ast_context.allocator).uri,
-							data.ast_context.allocator,
-						),
+						uri = strings.clone(common.file_uri(field.pos.file), data.ast_context.allocator),
 					},
-				}
+				)
 				// In the case of a Field_Value, we explicitly add them so we can find the LHS correctly for things like renaming
 				if field, ok := field.derived.(^ast.Field_Value); ok {
 					if ident, ok := field.field.derived.(^ast.Ident); ok {
-						data.symbols[cast(uintptr)ident] = SymbolAndNode {
-							node = ident,
-							symbol = Symbol {
+						symbols_store(
+							data,
+							cast(uintptr)ident,
+							ident,
+							Symbol {
 								name = ident.name,
 								range = common.get_token_range(ident, string(data.document.text)),
-								uri = strings.clone(
-									common.create_uri(field.pos.file, data.ast_context.allocator).uri,
-									data.ast_context.allocator,
-								),
+								uri = strings.clone(common.file_uri(field.pos.file), data.ast_context.allocator),
 							},
-						}
+						)
 					} else if binary, ok := field.field.derived.(^ast.Binary_Expr); ok {
-						data.symbols[cast(uintptr)binary] = SymbolAndNode {
-							node = binary,
-							symbol = Symbol {
+						symbols_store(
+							data,
+							cast(uintptr)binary,
+							binary,
+							Symbol {
 								name = "binary",
 								range = common.get_token_range(binary, string(data.document.text)),
-								uri = strings.clone(
-									common.create_uri(field.pos.file, data.ast_context.allocator).uri,
-									data.ast_context.allocator,
-								),
+								uri = strings.clone(common.file_uri(field.pos.file), data.ast_context.allocator),
 							},
-						}
+						)
 					}
 				}
 			}
@@ -748,16 +771,15 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		resolve_node(n.type, data)
 		resolve_node(n.bit_size, data)
 		if data.flag != .None {
-			data.symbols[cast(uintptr)n.name] = SymbolAndNode {
-				node = n.name,
-				symbol = Symbol {
+			symbols_store(
+				data,
+				cast(uintptr)n.name,
+				n.name,
+				Symbol {
 					range = common.get_token_range(n.name, string(data.document.text)),
-					uri = strings.clone(
-						common.create_uri(n.pos.file, data.ast_context.allocator).uri,
-						data.ast_context.allocator,
-					),
+					uri = strings.clone(common.file_uri(n.pos.file), data.ast_context.allocator),
 				},
-			}
+			)
 		}
 	case:
 	}
@@ -780,10 +802,25 @@ add_label :: proc(label: ^ast.Expr, data: ^FileResolveData) {
 
 	if ident, ok := label.derived.(^ast.Ident); ok {
 		if symbol, ok := resolve_label(data.ast_context, ident.name); ok {
-			data.symbols[cast(uintptr)label] = SymbolAndNode {
-				node = label,
-				symbol = symbol,
-			}
+			symbols_store(data, cast(uintptr)label, label, symbol)
 		}
+	}
+}
+
+
+@(private = "file")
+symbols_store :: proc(data: ^FileResolveData, key: uintptr, node: ^ast.Node, symbol: Symbol) {
+	symbol_ptr, _ := mem.new_clone(symbol, data.ast_context.allocator)
+	data.symbols[key] = SymbolAndNode{node = node, symbol = symbol_ptr}
+}
+
+@(private = "file")
+symbols_store_unresolved :: proc(data: ^FileResolveData, key: uintptr, node: ^ast.Node, is_selector_expression_unresolved: bool) {
+	symbol_ptr, _ := mem.new(Symbol, data.ast_context.allocator)
+	data.symbols[key] = SymbolAndNode {
+		node                              = node,
+		symbol                            = symbol_ptr,
+		is_unresolved                     = true,
+		is_selector_expression_unresolved = is_selector_expression_unresolved,
 	}
 }

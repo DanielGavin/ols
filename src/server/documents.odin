@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:os"
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:mem/virtual"
 import "core:odin/ast"
 import "core:odin/parser"
@@ -50,6 +51,7 @@ Document :: struct {
 	version:            Maybe(int),
 	session:            u64, // used to identify stale documents after re-opening.
 	symbols:            Maybe(SymbolAndNodeMap), // Cache resolved symbols for open documents, cleared on change
+	analysis:           DocumentAnalysis, // Per-declaration semantic tokens and inlay hints, reused across edits
 }
 
 
@@ -99,6 +101,7 @@ document_storage_shutdown :: proc() {
 			free(v.allocator)
 		}
 		destroy_document_symbol_cache(&v)
+		document_analysis_destroy(&v.analysis)
 		delete(k)
 	}
 
@@ -111,12 +114,15 @@ document_storage_shutdown :: proc() {
 	delete(document_storage.documents)
 }
 
+// The first block is big enough for a large file's AST, so a re-parse reuses it instead of mapping pages again.
+DOCUMENT_ARENA_RESERVE :: 16 * mem.Megabyte
+
 document_get_new_allocator :: proc() -> ^virtual.Arena {
 	if len(document_storage.free_allocators) > 0 {
 		return pop(&document_storage.free_allocators)
 	} else {
 		allocator := new(virtual.Arena)
-		_ = virtual.arena_init_growing(allocator)
+		_ = virtual.arena_init_growing(allocator, DOCUMENT_ARENA_RESERVE)
 		return allocator
 	}
 }
@@ -252,8 +258,6 @@ document_apply_changes :: proc(
 	uri_string: string,
 	changes: [dynamic]TextDocumentContentChangeEvent,
 	version: Maybe(int),
-	config: ^common.Config,
-	writer: ^Writer,
 ) -> common.Error {
 
 	spall.trace(#procedure, uri_string)
@@ -265,6 +269,9 @@ document_apply_changes :: proc(
 	}
 
 	document := &document_storage.documents[uri.path]
+	if document == nil {
+		return .InvalidRequest
+	}
 
 	document.version = version
 
@@ -307,8 +314,7 @@ document_apply_changes :: proc(
 
 				document.text = new_text
 			} else {
-				//order matters here, we need to make sure we swap the data already in the text before the middle
-				copy(document.text, lower)
+				//the upper part moves first, so the middle can be written over its old place
 				copy(document.text[len(lower) + len(middle):], upper)
 				copy(document.text[len(lower):], middle)
 			}
@@ -324,6 +330,20 @@ document_apply_changes :: proc(
 				copy(document.text, change.text)
 			}
 		}
+	}
+
+	return .None
+}
+
+document_refresh_uri :: proc(uri_string: string, config: ^common.Config, writer: ^Writer) -> common.Error {
+	uri, parsed_ok := common.parse_uri(uri_string, context.temp_allocator)
+	if !parsed_ok {
+		return .ParseError
+	}
+
+	document := &document_storage.documents[uri.path]
+	if document == nil {
+		return .InternalError
 	}
 
 	return document_refresh(document, config, writer)
@@ -348,6 +368,7 @@ document_close :: proc(uri_string: string) -> common.Error {
 	document_free_allocator(document.allocator)
 	document.allocator = nil
 	destroy_document_symbol_cache(document)
+	document_analysis_destroy(&document.analysis)
 	document.client_owned = false
 
 	common.delete_uri(document.uri)
@@ -541,11 +562,12 @@ parse_imports :: proc(document: ^Document, config: ^common.Config) {
 		}
 	}
 
+	pkg_names := make([dynamic]string, 0, len(imports) + 1, context.temp_allocator)
 	for imp in imports {
-		try_build_package(imp.name)
+		append(&pkg_names, imp.name)
 	}
-
-	try_build_package(document.package_name)
+	append(&pkg_names, document.package_name)
+	try_build_packages(pkg_names[:])
 
 	document.imports = imports[:]
 }

@@ -347,9 +347,8 @@ resolve_check_paths :: proc(mode: Check_Mode, paths: []string, config: ^common.C
 
 CheckProcess :: struct {
 	process:  os.Process,
-	reader:   ^os.File,
+	output:   string, // `odin check` writes its json errors here, read once the process has exited
 	finished: bool,
-	buffer:   [dynamic]u8,
 }
 
 check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, config: ^common.Config) -> (semantics: []string) {
@@ -410,7 +409,9 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 		return
 	}
 
-	clear_diagnostics(.Check)
+	for uri in diagnostics[.Check] {
+		remove_diagnostics(.Check, uri)
+	}
 
 	command := config.odin_command
 	if command == "" {
@@ -423,7 +424,7 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 		if k == "" || k == "core" || k == "vendor" || k == "base" {
 			continue
 		}
-		append(&collections, fmt.aprintf("-collection:%v=%v", k, v))
+		append(&collections, fmt.tprintf("-collection:%v=%v", k, v))
 	}
 
 	jobs := make([dynamic][]string, 0, len(paths), context.temp_allocator)
@@ -460,7 +461,7 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 	}
 
 	max_concurrent_checks := max(1, os.get_processor_core_count())
-	processes := make([dynamic]CheckProcess, 0, len(jobs))
+	processes := make([dynamic]CheckProcess, 0, len(jobs), context.temp_allocator)
 
 	errors   := make([dynamic]Json_Errors, 0, len(jobs), context.temp_allocator)
 	exported := make([dynamic]string, 0, len(jobs), context.temp_allocator)
@@ -470,6 +471,11 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 	running_count := 0
 	start := time.now()
 
+	output_dir := checker_dir()
+	if output_dir == "" {
+		return
+	}
+
 	for running_count > 0 || next_index < len(jobs) {
 		for running_count < max_concurrent_checks && next_index < len(jobs) {
 			semantics_file := ""
@@ -477,7 +483,8 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 				semantics_file = fmt.tprintf("%s/semantics-%d.cbor", checker_dir(), next_index)
 				_ = os.remove(semantics_file)
 			}
-			p, ok := start_check_process(command, jobs[next_index], collections[:], overlay, semantics_file, config)
+			output := fmt.tprintf("%s/output-%d.json", output_dir, next_index)
+			p, ok := start_check_process(command, jobs[next_index], collections[:], overlay, semantics_file, output, config)
 			next_index += 1
 			if !ok {
 				continue
@@ -506,12 +513,6 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 				continue
 			}
 
-			buf: [1024]u8
-			n, _ := os.read(p.reader, buf[:])
-			if n > 0 {
-				_, _ = append(&p.buffer, ..buf[:n])
-			}
-
 			state, err := os.process_wait(p.process, 0)
 			if err != nil {
 				continue
@@ -524,38 +525,31 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 			p.finished = true
 			running_count -= 1
 
-			for {
-				n, read_err := os.read(p.reader, buf[:])
-				if n > 0 {
-					_, _ = append(&p.buffer, ..buf[:n])
-				}
-				if read_err != nil {
-					break
-				}
+			output, read_err := os.read_entire_file(p.output, context.temp_allocator)
+			_ = os.remove(p.output)
+			if read_err != nil {
+				log.errorf("Failed to read the output of `odin check`: %v", read_err)
+				continue
 			}
 
-			os.close(p.reader)
-			p.reader = nil
-
-			output := string(p.buffer[:])
 			if use_workspace {
 				for flag in ([]string{"'workspace'", "'overlay'", "'export-semantics'"}) {
-					lacks_workspace ||= strings.contains(output, fmt.tprintf("Unknown flag: %s", flag))
+					lacks_workspace ||= strings.contains(string(output), fmt.tprintf("Unknown flag: %s", flag))
 				}
 				if lacks_workspace {
 					continue
 				}
 			}
 
-			if len(p.buffer) > 0 {
+			if len(output) > 0 {
 				json_errors: Json_Errors
 				if res := json.unmarshal(
-					p.buffer[:],
+					output,
 					&json_errors,
 					json.DEFAULT_SPECIFICATION,
 					context.temp_allocator,
 				); res != nil {
-					log.errorf("Failed to unmarshal check results: %v, %v", res, string(p.buffer[:]))
+					log.errorf("Failed to unmarshal check results: %v, %v", res, string(output))
 					continue
 				}
 				append(&errors, json_errors)
@@ -568,7 +562,9 @@ check :: proc(mode: Check_Mode, check_paths: []string, buffers: []Check_Buffer, 
 	}
 
 	for p in processes {
-		os.close(p.reader)
+		if !p.finished {
+			_ = os.remove(p.output)
+		}
 	}
 
 	if lacks_workspace {
@@ -657,6 +653,7 @@ start_check_process :: proc(
 	collections: []string,
 	overlay:     string,
 	semantics:   string,
+	output:      string,
 	config:      ^common.Config,
 ) -> (
 	CheckProcess,
@@ -694,26 +691,25 @@ start_check_process :: proc(
 		}
 	}
 
-	r, w, err := os.pipe()
-	if err != nil {
-		log.errorf("failed to create pipe for `odin check`: %v\n", err)
+	// A file rather than a pipe: reading a pipe blocks until the process writes, which would stall the other checks.
+	output_file, open_err := os.open(output, {.Write, .Create, .Trunc})
+	if open_err != nil {
+		log.errorf("failed to create the output for `odin check`: %v\n", open_err)
 		return CheckProcess{}, false
 	}
-	defer os.close(w)
+	defer os.close(output_file)
 
 	desc := os.Process_Desc {
 		command = cmd[:],
-		stdout  = w,
-		stderr  = w,
+		stdout  = output_file,
+		stderr  = output_file,
 	}
 
 	p, perr := os.process_start(desc)
 	if perr != nil {
-		os.close(r)
 		log.errorf("failed to start process for `odin check`: %v\n", perr)
 		return CheckProcess{}, false
 	}
 
-	buffer := make([dynamic]u8, 0, mem.Kilobyte * 200, context.temp_allocator)
-	return CheckProcess{process = p, reader = r, buffer = buffer}, true
+	return CheckProcess{process = p, output = output}, true
 }

@@ -520,7 +520,7 @@ resolve_hover_information :: proc(
 		// The resolved Objc_Block type does not record which parameters are captures.
 		// Keep the original call so hover can count them and display them in brackets.
 		initializer: ^ast.Expr
-		if local, ok := get_local(ast_context, ident); ok {
+		if local, ok := get_local(&ast_context, ident); ok {
 			initializer = local.initializer
 		}
 

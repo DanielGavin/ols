@@ -1,6 +1,5 @@
 package common
 
-import "core:fmt"
 import "core:strings"
 
 /*
@@ -10,18 +9,12 @@ import "core:strings"
 max_pattern :: 63
 max_word :: 256
 
-awful_score: int = -(1 << 13)
+awful_score :: -(1 << 13)
 perfect_bonus :: 4
 miss :: 0
 match :: 1
 
 FuzzyCharTypeSet :: u8
-
-//do bitfield instead
-FuzzyScoreInfo :: struct {
-	score: int,
-	prev:  int,
-}
 
 FuzzyCharRole :: enum (u8) {
 	Unknown   = 0, // Stray control characters or impossible states.
@@ -37,20 +30,32 @@ FuzzyCharType :: enum (u8) {
 	Punctuation = 3, // ASCII punctuation (including Space)
 }
 
+FuzzyScore :: i16
+
 FuzzyMatcher :: struct {
-	pattern:          string,
-	word:             string,
-	lower_pattern:    string,
-	lower_word:       string,
-	scores:           [max_pattern + 1][max_word + 1][2]FuzzyScoreInfo,
-	pattern_count:    int,
-	pattern_type_set: FuzzyCharTypeSet,
-	word_type_set:    FuzzyCharTypeSet,
-	pattern_role:     [max_pattern]FuzzyCharRole,
-	word_count:       int,
-	score_scale:      f32,
-	word_role:        [max_word]FuzzyCharRole,
+	pattern:              string,
+	lower_pattern:        string,
+	pattern_count:        int,
+	pattern_mask:         u64,
+	pattern_type_set:     FuzzyCharTypeSet,
+	pattern_single_case:  bool,
+	pattern_role:         [max_pattern]FuzzyCharRole,
+	score_scale:          f32,
+	word:                 string,
+	lower_word:           string,
+	word_count:           int,
+	word_type_set:        FuzzyCharTypeSet,
+	word_role:            [max_word]FuzzyCharRole,
 }
+
+FuzzyScoreTable :: [(max_pattern + 1) * (max_word + 1) * 2]FuzzyScore
+
+// The score table is large and every match rewrites the cells it reads, so one per thread is enough.
+@(thread_local)
+fuzzy_score_table: FuzzyScoreTable
+
+@(thread_local)
+fuzzy_lower_buffer: [max_word]u8
 
 //odinfmt: disable
 char_roles: []u8 = {
@@ -84,74 +89,53 @@ make_fuzzy_matcher :: proc(pattern: string, allocator := context.temp_allocator)
 	matcher := new(FuzzyMatcher, allocator)
 
 	matcher.pattern_count = min(len(pattern), max_pattern)
-	matcher.score_scale = matcher.pattern_count > 0 ? 1 / cast(f32)(perfect_bonus * matcher.pattern_count) : 0
 	matcher.pattern = pattern[0:matcher.pattern_count]
-	matcher.lower_pattern = strings.to_lower(matcher.pattern, context.temp_allocator)
-
-	score_info_miss: FuzzyScoreInfo
-	score_info_miss.score = 0
-	score_info_miss.prev = miss
-
-	matcher.scores[0][0][miss] = score_info_miss
-
-	score_info_match: FuzzyScoreInfo
-	score_info_match.score = awful_score
-	score_info_match.prev = match
-
-	matcher.scores[0][0][match] = score_info_match
-
-	for p := 0; p < matcher.pattern_count; p += 1 {
-
-		for w := 0; w < p; w += 1 {
-
-			for a := 0; a < 2; a += 1 {
-				score_info: FuzzyScoreInfo
-				score_info.score = awful_score
-				score_info.prev = miss
-				matcher.scores[p][w][a] = score_info
-				ref := matcher.pattern_role[:matcher.pattern_count]
-				matcher.pattern_type_set = fuzzy_calculate_roles(matcher.pattern, &ref)
-			}
-		}
+	matcher.lower_pattern = strings.to_lower(matcher.pattern, allocator)
+	if matcher.pattern_count > 0 {
+		matcher.score_scale = 1 / cast(f32)(perfect_bonus * matcher.pattern_count)
 	}
+
+	matcher.pattern_type_set = fuzzy_calculate_roles(matcher.pattern, matcher.pattern_role[:matcher.pattern_count])
+	matcher.pattern_single_case =
+		(cast(uint)matcher.pattern_type_set == 1 << cast(uint)FuzzyCharType.Lower) ||
+		(cast(uint)matcher.pattern_type_set == 1 << cast(uint)FuzzyCharType.Upper)
+	matcher.pattern_mask = fuzzy_char_mask(matcher.lower_pattern)
 
 	return matcher
 }
 
-fuzzy_to_acronym :: proc(word: string) -> (string, bool) {
-	builder := strings.builder_make(context.temp_allocator)
-
+fuzzy_acronym_matches :: proc(word: string, pattern: string) -> bool {
 	if len(word) <= 1 {
-		return "", false
+		return false
 	}
 
-	i := 1
-	last_char := word[0]
-
-	strings.write_byte(&builder, last_char)
-
-	for i < len(word) {
-
-		if last_char == '_' {
-			strings.write_byte(&builder, word[i])
+	acronym_length := 1
+	for i := 1; i < len(word); i += 1 {
+		if word[i - 1] == '_' {
+			acronym_length += 1
 		}
-
-		last_char = word[i]
-
-		i += 1
+	}
+	if acronym_length <= 1 || acronym_length != len(pattern) {
+		return false
 	}
 
-	str := strings.to_string(builder)
-
-	if len(str) <= 1 {
-		return "", false
+	if word[0] != pattern[0] {
+		return false
+	}
+	pattern_idx := 1
+	for i := 1; i < len(word); i += 1 {
+		if word[i - 1] == '_' {
+			if word[i] != pattern[pattern_idx] {
+				return false
+			}
+			pattern_idx += 1
+		}
 	}
 
-	return str, true
+	return true
 }
-//changed from bool to int because of a linux bug - 10.05.2021
-fuzzy_match :: proc(matcher: ^FuzzyMatcher, word: string) -> (f32, int) {
 
+fuzzy_match :: proc(matcher: ^FuzzyMatcher, word: string) -> (f32, int) {
 	if !fuzzy_init(matcher, word) {
 		return 0, 0
 	}
@@ -160,17 +144,16 @@ fuzzy_match :: proc(matcher: ^FuzzyMatcher, word: string) -> (f32, int) {
 		return 1, 1
 	}
 
-	if acronym, ok := fuzzy_to_acronym(word); ok {
-		if acronym == matcher.pattern {
-			return 20, 1
-		}
+	if fuzzy_acronym_matches(word, matcher.pattern) {
+		return 20, 1
 	}
 
 	fuzzy_build_graph(matcher)
 
+	scores := &fuzzy_score_table
 	best := max(
-		cast(int)matcher.scores[matcher.pattern_count][matcher.word_count][miss].score,
-		cast(int)matcher.scores[matcher.pattern_count][matcher.word_count][match].score,
+		fuzzy_score_get(scores, matcher.pattern_count, matcher.word_count, miss),
+		fuzzy_score_get(scores, matcher.pattern_count, matcher.word_count, match),
 	)
 
 	if fuzzy_is_awful(best) {
@@ -190,7 +173,7 @@ fuzzy_is_awful :: proc(s: int) -> bool {
 	return s < awful_score / 2
 }
 
-fuzzy_calculate_roles :: proc(text: string, roles: ^[]FuzzyCharRole) -> FuzzyCharTypeSet {
+fuzzy_calculate_roles :: proc(text: string, roles: []FuzzyCharRole) -> FuzzyCharTypeSet {
 	if len(text) != len(roles) {
 		return 0
 	}
@@ -229,9 +212,27 @@ fuzzy_packed_lookup :: proc(data: $A/[]$T, i: uint) -> T {
 	return (data[i >> 2] >> ((i & 3) * 2)) & 3
 }
 
+fuzzy_char_bit :: proc(char: u8) -> u64 {
+	if char >= 'a' && char <= 'z' {
+		return u64(1) << u64(char - 'a')
+	}
+	if char >= '0' && char <= '9' {
+		return u64(1) << u64(26 + char - '0')
+	}
+	return u64(1) << u64(36 + int(char) % 28)
+}
+
+fuzzy_char_mask :: proc(text: string) -> u64 {
+	mask: u64
+	for i := 0; i < len(text); i += 1 {
+		mask |= fuzzy_char_bit(text[i])
+	}
+	return mask
+}
+
 fuzzy_init :: proc(matcher: ^FuzzyMatcher, word: string) -> bool {
 	matcher.word = word
-	matcher.word_count = min(max_word, len(matcher.word))
+	matcher.word_count = min(max_word, len(word))
 
 	if matcher.pattern_count > matcher.word_count {
 		return false
@@ -241,7 +242,36 @@ fuzzy_init :: proc(matcher: ^FuzzyMatcher, word: string) -> bool {
 		return true
 	}
 
-	matcher.lower_word = strings.to_lower(word, context.temp_allocator)
+	word_part := word[:matcher.word_count]
+	word_is_ascii := true
+	for i := 0; i < len(word_part); i += 1 {
+		if word_part[i] >= 0x80 {
+			word_is_ascii = false
+			break
+		}
+	}
+
+	if word_is_ascii {
+		word_mask: u64
+		for i := 0; i < len(word_part); i += 1 {
+			char := word_part[i]
+			if char >= 'A' && char <= 'Z' {
+				char += 'a' - 'A'
+			}
+			fuzzy_lower_buffer[i] = char
+			word_mask |= fuzzy_char_bit(char)
+		}
+		if matcher.pattern_mask & ~word_mask != 0 {
+			return false
+		}
+		matcher.lower_word = string(fuzzy_lower_buffer[:len(word_part)])
+	} else {
+		matcher.lower_word = strings.to_lower(word_part, context.temp_allocator)
+		matcher.word_count = min(matcher.word_count, len(matcher.lower_word))
+		if matcher.pattern_count > matcher.word_count {
+			return false
+		}
+	}
 
 	w, p := 0, 0
 
@@ -255,11 +285,24 @@ fuzzy_init :: proc(matcher: ^FuzzyMatcher, word: string) -> bool {
 		}
 	}
 
-	ref := matcher.word_role[:matcher.word_count]
-
-	matcher.word_type_set = fuzzy_calculate_roles(word, &ref)
+	matcher.word_type_set = fuzzy_calculate_roles(
+		word[:matcher.word_count],
+		matcher.word_role[:matcher.word_count],
+	)
 
 	return true
+}
+
+fuzzy_score_index :: #force_inline proc(pattern_idx: int, word_idx: int, last: int) -> int {
+	return (pattern_idx * (max_word + 1) + word_idx) * 2 + last
+}
+
+fuzzy_score_get :: #force_inline proc(scores: ^FuzzyScoreTable, pattern_idx: int, word_idx: int, last: int) -> int {
+	return int(scores[fuzzy_score_index(pattern_idx, word_idx, last)])
+}
+
+fuzzy_score_set :: #force_inline proc(scores: ^FuzzyScoreTable, pattern_idx: int, word_idx: int, last: int, score: int) {
+	scores[fuzzy_score_index(pattern_idx, word_idx, last)] = FuzzyScore(score)
 }
 
 fuzzy_skip_penalty :: proc(matcher: ^FuzzyMatcher, w: int) -> int {
@@ -275,117 +318,99 @@ fuzzy_skip_penalty :: proc(matcher: ^FuzzyMatcher, w: int) -> int {
 }
 
 fuzzy_build_graph :: proc(matcher: ^FuzzyMatcher) {
-	for w := 0; w < matcher.word_count; w += 1 {
+	pattern_count := matcher.pattern_count
+	word_count := matcher.word_count
+	scores := &fuzzy_score_table
 
-		s: FuzzyScoreInfo
+	fuzzy_score_set(scores, 0, 0, miss, 0)
+	fuzzy_score_set(scores, 0, 0, match, awful_score)
 
-		score := cast(int)matcher.scores[0][w][miss].score
+	for w := 0; w < word_count; w += 1 {
 		penalty := fuzzy_skip_penalty(matcher, w)
-		sum := score - penalty
-
-		s.score = sum
-		s.prev = miss
-
-		matcher.scores[0][w + 1][miss] = s
-
-		s.score = awful_score
-		s.prev = miss
-
-		matcher.scores[0][w + 1][match] = s
+		fuzzy_score_set(scores, 0, w + 1, miss, fuzzy_score_get(scores, 0, w, miss) - penalty)
+		fuzzy_score_set(scores, 0, w + 1, match, awful_score)
 	}
 
-	for p := 0; p < matcher.pattern_count; p += 1 {
-		for w := p; w < matcher.word_count; w += 1 {
-			score := &matcher.scores[p + 1][w + 1]
-			pre_miss := &matcher.scores[p + 1][w]
+	for p := 1; p < pattern_count; p += 1 {
+		for w := 0; w < p; w += 1 {
+			fuzzy_score_set(scores, p, w, miss, awful_score)
+			fuzzy_score_set(scores, p, w, match, awful_score)
+		}
+	}
 
-			match_miss_score := pre_miss[match].score
-			miss_miss_score := pre_miss[miss].score
+	// The original zeroed this row; the last pattern row reads these cells.
+	for w := 0; w < pattern_count; w += 1 {
+		fuzzy_score_set(scores, pattern_count, w, miss, 0)
+		fuzzy_score_set(scores, pattern_count, w, match, 0)
+	}
 
-			if p < matcher.pattern_count - 1 {
+	for p := 0; p < pattern_count; p += 1 {
+		for w := p; w < word_count; w += 1 {
+			match_miss_score := fuzzy_score_get(scores, p + 1, w, match)
+			miss_miss_score := fuzzy_score_get(scores, p + 1, w, miss)
+
+			if p < pattern_count - 1 {
 				match_miss_score -= fuzzy_skip_penalty(matcher, w)
 				miss_miss_score -= fuzzy_skip_penalty(matcher, w)
 			}
 
 			if match_miss_score > miss_miss_score {
-				s: FuzzyScoreInfo
-				s.score = match_miss_score
-				s.prev = match
-				score[miss] = s
+				fuzzy_score_set(scores, p + 1, w + 1, miss, match_miss_score)
 			} else {
-				s: FuzzyScoreInfo
-				s.score = miss_miss_score
-				s.prev = miss
-				score[miss] = s
+				fuzzy_score_set(scores, p + 1, w + 1, miss, miss_miss_score)
 			}
 
-			pre_match := &matcher.scores[p][w]
+			match_match_score := awful_score
+			if fuzzy_allow_match(matcher, p, w, match) {
+				match_match_score = fuzzy_score_get(scores, p, w, match) + fuzzy_match_bonus(matcher, p, w, match)
+			}
 
-			match_match_score :=
-				fuzzy_allow_match(matcher, p, w, match) ? cast(int)pre_match[match].score + fuzzy_match_bonus(matcher, p, w, match) : awful_score
-
-			miss_match_score :=
-				fuzzy_allow_match(matcher, p, w, miss) ? cast(int)pre_match[miss].score + fuzzy_match_bonus(matcher, p, w, miss) : awful_score
+			miss_match_score := awful_score
+			if fuzzy_allow_match(matcher, p, w, miss) {
+				miss_match_score = fuzzy_score_get(scores, p, w, miss) + fuzzy_match_bonus(matcher, p, w, miss)
+			}
 
 			if match_match_score > miss_match_score {
-				s: FuzzyScoreInfo
-				s.score = match_match_score
-				s.prev = match
-				score[match] = s
+				fuzzy_score_set(scores, p + 1, w + 1, match, match_match_score)
 			} else {
-				s: FuzzyScoreInfo
-				s.score = miss_match_score
-				s.prev = miss
-				score[match] = s
+				fuzzy_score_set(scores, p + 1, w + 1, match, miss_match_score)
 			}
 		}
 	}
 }
 
 fuzzy_match_bonus :: proc(matcher: ^FuzzyMatcher, p: int, w: int, last: int) -> int {
-	assert(matcher.lower_pattern[p] == matcher.lower_word[w])
-
 	s := 1
-
-	is_pattern_single_case := (cast(uint)matcher.pattern_type_set == 1 << cast(uint)FuzzyCharType.Lower)
-	is_pattern_single_case |= (cast(uint)matcher.pattern_type_set == 1 << cast(uint)FuzzyCharType.Upper)
 
 	// Bonus: case matches, or a Head in the pattern aligns with one in the word.
 	// Single-case patterns lack segmentation signals and we assume any character
 	// can be a head of a segment.
 	if matcher.pattern[p] == matcher.word[w] ||
 	   (matcher.word_role[w] == FuzzyCharRole.Head &&
-			   (is_pattern_single_case || matcher.pattern_role[p] == FuzzyCharRole.Head)) {
+			   (matcher.pattern_single_case || matcher.pattern_role[p] == FuzzyCharRole.Head)) {
 		s += 1
-		//fmt.println("match 1");
 	}
 
 	// Bonus: a consecutive match. First character match also gets a bonus to
 	// ensure prefix final match score normalizes to 1.0.
 	if w == 0 || last == match {
 		s += 2
-		//fmt.println("match 2");
 	}
 
 	// Penalty: matching inside a segment (and previous char wasn't matched).
 	if matcher.word_role[w] == FuzzyCharRole.Tail && p > 0 && last == miss {
 		s -= 3
-		//fmt.println("match 3");
 	}
 
 	// Penalty: a Head in the pattern matches in the middle of a word segment.
 	if matcher.pattern_role[p] == FuzzyCharRole.Head && matcher.word_role[w] == FuzzyCharRole.Tail {
 		s -= 1
-		//fmt.println("match 4");
 	}
 
 	// Penalty: matching the first pattern character in the middle of a segment.
 	if p == 0 && matcher.word_role[w] == FuzzyCharRole.Tail {
 		s -= 4
-		//fmt.println("match 5");
 	}
-
-	assert(s <= perfect_bonus)
 
 	return s
 }

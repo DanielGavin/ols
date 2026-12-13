@@ -843,7 +843,7 @@ free_ast_node :: proc(node: ^ast.Node, allocator: mem.Allocator) {
 		free_ast(n.stmt, allocator)
 	case ^ast.For_Stmt:
 		free_ast(n.label, allocator)
-		free_ast(n.unroll_args, allocator)
+		free_ast(for_unroll_args(n), allocator)
 		free_ast(n.init, allocator)
 		free_ast(n.cond, allocator)
 		free_ast(n.post, allocator)
@@ -852,7 +852,7 @@ free_ast_node :: proc(node: ^ast.Node, allocator: mem.Allocator) {
 		free_ast(n.label, allocator)
 		free_ast(n.init, allocator)
 		free_ast(n.vals, allocator)
-		free_ast(n.unroll_args, allocator)
+		free_ast(range_unroll_args(n), allocator)
 		free_ast(n.expr, allocator)
 		free_ast(n.body, allocator)
 	case ^ast.Case_Clause:
@@ -1536,6 +1536,35 @@ repeat :: proc(value: string, count: int, allocator := context.allocator) -> str
 	return strings.repeat(value, count, allocator)
 }
 
+// Comment groups are in source order, so their start and end lines never decrease.
+comments_first_from_line :: proc(comments: []^ast.Comment_Group, line: int, start_index: int) -> int {
+	low := start_index
+	high := len(comments)
+	for low < high {
+		middle := low + (high - low) / 2
+		if comments[middle].pos.line < line {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	return low
+}
+
+comments_first_ending_on_line :: proc(comments: []^ast.Comment_Group, line: int, start_index: int) -> int {
+	low := start_index
+	high := len(comments)
+	for low < high {
+		middle := low + (high - low) / 2
+		if comments[middle].end.line < line {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	return low
+}
+
 // Retrives the comment group from the specified line of the file
 // Returns the index where the comment was found
 get_file_comment :: proc(
@@ -1547,19 +1576,19 @@ get_file_comment :: proc(
 	^ast.Comment_Group,
 	int,
 ) {
-	// TODO: linear scan might be a bit slow for files with lots of comments?
-	for i := start_index; i < len(file.comments); i += 1 {
+	for i := comments_first_from_line(file.comments[:], line, start_index); i < len(file.comments); i += 1 {
 		c := file.comments[i]
-		if c.pos.line == line {
-			for item, j in c.list {
-				comment := new_type(ast.Comment_Group, item.pos, parser.end_pos(item), allocator)
-				if j == len(c.list) - 1 {
-					comment.list = c.list[j:]
-				} else {
-					comment.list = c.list[j:j + 1]
-				}
-				return comment, i
+		if c.pos.line != line {
+			break
+		}
+		for item, j in c.list {
+			comment := new_type(ast.Comment_Group, item.pos, parser.end_pos(item), allocator)
+			if j == len(c.list) - 1 {
+				comment.list = c.list[j:]
+			} else {
+				comment.list = c.list[j:j + 1]
 			}
+			return comment, i
 		}
 	}
 	return nil, -1
@@ -1577,8 +1606,11 @@ get_file_doc :: proc(
 	^ast.Comment_Group,
 	int,
 ) {
-	for i := start_index; i < len(file.comments); i += 1 {
+	for i := comments_first_ending_on_line(file.comments[:], end_line, start_index); i < len(file.comments); i += 1 {
 		c := file.comments[i]
+		if c.end.line > end_line {
+			break
+		}
 		if c.end.line == end_line {
 			docs := new_type(ast.Comment_Group, c.pos, c.end, allocator)
 			if start_line != -1 {

@@ -788,14 +788,14 @@ get_document_position_node :: proc(node: ^ast.Node, position_context: ^DocumentP
 		get_document_position(n.stmt, position_context)
 	case ^ast.For_Stmt:
 		get_document_position_label(n.label, position_context)
-		get_document_position(n.unroll_args, position_context)
+		get_document_position(for_unroll_args(n), position_context)
 		get_document_position(n.init, position_context)
 		get_document_position(n.cond, position_context)
 		get_document_position(n.post, position_context)
 		get_document_position(n.body, position_context)
 	case ^ast.Range_Stmt:
 		get_document_position_label(n.label, position_context)
-		get_document_position(n.unroll_args, position_context)
+		get_document_position(range_unroll_args(n), position_context)
 		get_document_position(n.init, position_context)
 		get_document_position(n.vals, position_context)
 		get_document_position(n.expr, position_context)

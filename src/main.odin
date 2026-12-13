@@ -36,6 +36,7 @@ run :: proc(reader: ^server.Reader, writer: ^server.Writer) {
 	common.config.running = true
 
 	logger = new(log.Logger)
+	logger^ = server.create_lsp_logger(writer, log.Level.Error)
 
 	request_thread_data := server.RequestThreadData {
 		reader = reader,
@@ -50,11 +51,9 @@ run :: proc(reader: ^server.Reader, writer: ^server.Writer) {
 	*/
 
 	server.requests = make([dynamic]server.Request, context.allocator)
-	server.deletings = make([dynamic]server.Request, context.allocator)
+	server.deletings = make([dynamic]server.RequestId, context.allocator)
 
 	request_thread = thread.create_and_start_with_data(cast(rawptr)&request_thread_data, server.thread_request_main)
-
-	logger^ = server.create_lsp_logger(writer, log.Level.Error)
 
 	{
 		context.logger = logger^
@@ -67,11 +66,10 @@ run :: proc(reader: ^server.Reader, writer: ^server.Writer) {
 
 
 	for common.config.running {
+		//Currently letting verbose use error, since some ast prints causes crashes - most likely a bug in core:fmt.
+		logger.lowest_level = .Error
 		if common.config.verbose {
-			//Currently letting verbose use error, since some ast prints causes crashes - most likely a bug in core:fmt.
-			logger^ = server.create_lsp_logger(writer, log.Level.Info)
-		} else {
-			logger^ = server.create_lsp_logger(writer, log.Level.Error)
+			logger.lowest_level = .Info
 		}
 
 		context.logger = logger^
@@ -121,7 +119,7 @@ main :: proc() {
 	context.logger = log.create_file_logger(fh, log.Level.Info)
 	*/
 
-	init_global_temporary_allocator(mem.Megabyte * 100)
+	init_global_temporary_allocator(mem.Megabyte * 8)
 
 	run(&reader, &writer)
 }

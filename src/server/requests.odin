@@ -7,7 +7,10 @@ import "core:unicode/utf8"
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:hash"
 import "core:log"
+import "core:mem"
+import "core:mem/virtual"
 import "core:os"
 import "core:path/filepath"
 import path "core:path/slashpath"
@@ -48,19 +51,32 @@ RequestThreadData :: struct {
 	logger: ^log.Logger,
 }
 
+// A parsed message. Its json value lives in `arena`, which is recycled once the message is handled.
 Request :: struct {
 	// Nil id means it's a notification - do not respond
-	id:       RequestId,
-	value:    json.Value,
-	sequence: int,
+	id:           RequestId,
+	method:       string,
+	document_uri: string, // textDocument.uri, empty when the message has none
+	value:        json.Value,
+	sequence:     int,
+	arena:        ^virtual.Arena,
+	dropped:      bool, // answered with drop_error, kept in the queue until the head passes it
+	drop_error:   common.Error,
 }
 
+// Requests of the same method for the same document: an older one is dropped when a newer one is queued.
+Request_Key :: struct {
+	method:       string,
+	document_uri: string,
+}
 
 requests_semaphore: sync.Sema
 requests_mutex: sync.Mutex
 
 requests: [dynamic]Request
-deletings: [dynamic]Request
+requests_head: int // requests before this index have been handled or dropped
+deletings: [dynamic]RequestId // ids from $/cancelRequest, heap allocated, guarded by requests_mutex
+request_arena_pool: [dynamic]^virtual.Arena // guarded by requests_mutex
 
 request_sequence:                int
 latest_document_change_sequence: int
@@ -81,8 +97,10 @@ thread_request_main :: proc(data: rawptr) {
 			return
 		}
 
+		arena := request_arena_get()
+
 		value: json.Value
-		value, success = read_and_parse_body(request_data.reader, header)
+		value, success = read_and_parse_body(request_data.reader, header, virtual.arena_allocator(arena))
 
 		if (!success) {
 			log.error("Failed to read and parse body")
@@ -105,7 +123,7 @@ thread_request_main :: proc(data: rawptr) {
 				id = v
 				//Hack to support dynamic registering without changing too much
 				if v == "REGISTER_DYNAMIC_CAPABILITIES" {
-					json.destroy_value(root)
+					request_arena_release(arena)
 					continue
 				}
 			case json.Integer:
@@ -115,21 +133,39 @@ thread_request_main :: proc(data: rawptr) {
 			}
 		}
 
-		sync.mutex_lock(&requests_mutex)
+		method, method_ok := root["method"].(json.String)
 
-		method := root["method"].(json.String)
+		if !method_ok {
+			log.error("Message has no method")
+			request_arena_release(arena)
+			continue
+		}
 
 		spall.trace("request", fmt.tprint(method, id))
 
+		sync.mutex_lock(&requests_mutex)
+
 		if method == "$/cancelRequest" {
-			append(&deletings, Request{id = id})
-			json.destroy_value(root)
+			if cancel_id, has_cancel_id := cancel_request_id(root); has_cancel_id {
+				append(&deletings, cancel_id)
+			}
+			request_arena_recycle(arena)
 		} else {
 			request_sequence += 1
 			if method == "textDocument/didChange" {
 				intrinsics.atomic_store(&latest_document_change_sequence, request_sequence)
 			}
-			append(&requests, Request{id = id, value = root, sequence = request_sequence})
+			append(
+				&requests,
+				Request {
+					id = id,
+					method = method,
+					document_uri = document_uri_of(root),
+					value = root,
+					sequence = request_sequence,
+					arena = arena,
+				},
+			)
 			sync.sema_post(&requests_semaphore)
 		}
 
@@ -137,6 +173,73 @@ thread_request_main :: proc(data: rawptr) {
 
 		free_all(context.temp_allocator)
 	}
+}
+
+request_arena_get :: proc() -> ^virtual.Arena {
+	sync.mutex_lock(&requests_mutex)
+	defer sync.mutex_unlock(&requests_mutex)
+
+	if len(request_arena_pool) > 0 {
+		return pop(&request_arena_pool)
+	}
+
+	arena := new(virtual.Arena)
+	_ = virtual.arena_init_growing(arena)
+	return arena
+}
+
+// Requires requests_mutex to be held.
+request_arena_recycle :: proc(arena: ^virtual.Arena) {
+	virtual.arena_free_all(arena)
+	append(&request_arena_pool, arena)
+}
+
+request_arena_release :: proc(arena: ^virtual.Arena) {
+	sync.mutex_lock(&requests_mutex)
+	defer sync.mutex_unlock(&requests_mutex)
+
+	request_arena_recycle(arena)
+}
+
+cancel_request_id :: proc(root: json.Object) -> (RequestId, bool) {
+	params, ok := root["params"].(json.Object)
+	if !ok {
+		return nil, false
+	}
+
+	id_value, id_ok := params["id"]
+	if !id_ok {
+		return nil, false
+	}
+
+	#partial switch v in id_value {
+	case json.String:
+		return strings.clone(v), true
+	case json.Integer:
+		return v, true
+	}
+	return nil, false
+}
+
+delete_request_id :: proc(id: RequestId) {
+	if text, is_string := id.(string); is_string {
+		delete(text)
+	}
+}
+
+document_uri_of :: proc(root: json.Object) -> string {
+	params, params_ok := root["params"].(json.Object)
+	if !params_ok {
+		return ""
+	}
+
+	text_document, text_document_ok := params["textDocument"].(json.Object)
+	if !text_document_ok {
+		return ""
+	}
+
+	uri, _ := text_document["uri"].(json.String)
+	return uri
 }
 
 read_and_parse_header :: proc(reader: ^Reader) -> (Header, bool) {
@@ -218,19 +321,19 @@ ensure_valid_utf8 :: proc(s: string, allocator := context.temp_allocator) -> str
 	return s
 }
 
-read_and_parse_body :: proc(reader: ^Reader, header: Header) -> (json.Value, bool) {
+// The parsed value copies every string, so the body buffer can be reused for the next message.
+read_and_parse_body :: proc(reader: ^Reader, header: Header, allocator: mem.Allocator) -> (json.Value, bool) {
 	value: json.Value
 
-	data := make([]u8, header.content_length, context.temp_allocator)
-
-	if !read_sized(reader, data) {
+	data, read_ok := read_body(reader, header.content_length)
+	if !read_ok {
 		log.error("Failed to read body")
 		return value, false
 	}
 
 	err: json.Error
 	s := ensure_valid_utf8(string(data), context.temp_allocator)
-	value, err = json.parse_string(data = s, allocator = context.allocator, parse_integers = true)
+	value, err = json.parse_string(data = s, allocator = allocator, parse_integers = true)
 
 	if (err != json.Error.None) {
 		log.error("Failed to parse body", err)
@@ -246,7 +349,6 @@ call_map: map[string]proc(_: json.Value, _: RequestId, _: ^common.Config, _: ^Wr
 	"shutdown"                          = request_shutdown,
 	"exit"                              = notification_exit,
 	"textDocument/didOpen"              = notification_did_open,
-	"textDocument/didChange"            = notification_did_change,
 	"textDocument/didClose"             = notification_did_close,
 	"textDocument/didSave"              = notification_did_save,
 	"textDocument/definition"           = request_definition,
@@ -282,56 +384,17 @@ notification_map: map[string]struct{} = {
 }
 
 consume_requests :: proc(config: ^common.Config, writer: ^Writer) -> bool {
-	temp_requests := make([dynamic]Request, 0, context.allocator)
-	defer delete(temp_requests)
-
 	if sync.atomic_exchange(&semantics_store.refresh, false) && config.enable_compiler_semantics {
 		semantics_refresh(config, writer)
 	}
 
-	sync.mutex_lock(&requests_mutex)
-
-	for d in deletings {
-		delete_index := -1
-		for request, i in requests {
-			if request.id == d.id {
-				delete_index := i
-				break
-			}
+	for {
+		request, has_request := request_pop(writer)
+		if !has_request {
+			break
 		}
-		if delete_index != -1 {
-			cancel(requests[delete_index].value, requests[delete_index].id, writer, config)
-			ordered_remove(&requests, delete_index)
-		}
-	}
-	clear(&deletings)
 
-	for request in requests {
-		append(&temp_requests, request)
-	}
-
-	sync.mutex_unlock(&requests_mutex)
-
-	request_index := 0
-
-	for ; request_index < len(temp_requests); request_index += 1 {
-		request := temp_requests[request_index]
-		active_request_sequence = request.sequence
-		call(request.value, request.id, writer, config)
-		clear_index_cache()
-		free_all(context.temp_allocator)
-	}
-
-	sync.mutex_lock(&requests_mutex)
-
-	for i := 0; i < request_index; i += 1 {
-		pop_front(&requests)
-	}
-
-	sync.mutex_unlock(&requests_mutex)
-
-	if request_index != len(temp_requests) {
-		sync.sema_post(&requests_semaphore)
+		request_handle(&request, config, writer)
 	}
 
 	if common.config.running {
@@ -341,17 +404,162 @@ consume_requests :: proc(config: ^common.Config, writer: ^Writer) -> bool {
 	return true
 }
 
-semantic_tokens_request_is_stale :: proc() -> bool {
-	return intrinsics.atomic_load(&latest_document_change_sequence) > active_request_sequence
+request_handle :: proc(request: ^Request, config: ^common.Config, writer: ^Writer) {
+	active_request_sequence = request.sequence
+
+	if request.method == "textDocument/didChange" {
+		did_change_handle_run(request, config, writer)
+	} else {
+		call(request.value, request.id, writer, config)
+	}
+
+	clear_index_cache()
+	request_release(request)
+	free_all(context.temp_allocator)
 }
 
+// Applies every didChange for the document that is next in the queue, then parses and publishes once.
+did_change_handle_run :: proc(request: ^Request, config: ^common.Config, writer: ^Writer) {
+	applied := false
+	if _, err := did_change_apply(request_params(request.value)); err == .None {
+		applied = true
+	}
 
-cancel :: proc(value: json.Value, id: RequestId, writer: ^Writer, config: ^common.Config) {
-	response := make_response_message(id = id, params = ResponseParams{})
+	for {
+		follower, has_follower := request_pop(writer, request.document_uri)
+		if !has_follower {
+			break
+		}
 
-	json.destroy_value(value)
+		if _, err := did_change_apply(request_params(follower.value)); err == .None {
+			applied = true
+		}
+		request_release(&follower)
+	}
 
-	send_response(response, writer)
+	if applied {
+		did_change_finish(request.document_uri, config, writer)
+	}
+}
+
+request_release :: proc(request: ^Request) {
+	request_arena_release(request.arena)
+	request.arena = nil
+}
+
+// Takes the next live request. With `coalesce_uri` set, only a didChange for that document is taken.
+// Cancelled requests and older requests superseded by a newer one are answered with RequestCancelled here.
+request_pop :: proc(writer: ^Writer, coalesce_uri: Maybe(string) = nil) -> (Request, bool) {
+	dropped := make([dynamic]Request, context.temp_allocator)
+
+	sync.mutex_lock(&requests_mutex)
+
+	request_drop_locked(&dropped)
+
+	for requests_head < len(requests) && requests[requests_head].dropped {
+		requests_head += 1
+	}
+
+	next: Request
+	found := false
+	if requests_head < len(requests) {
+		head := requests[requests_head]
+		take := true
+		if document_uri, coalescing := coalesce_uri.?; coalescing {
+			take = head.method == "textDocument/didChange" && head.document_uri == document_uri
+		}
+		if take {
+			next = head
+			requests_head += 1
+			found = true
+		}
+	}
+
+	if requests_head == len(requests) {
+		clear(&requests)
+		requests_head = 0
+	} else if requests_head > 64 && requests_head * 2 > len(requests) {
+		remaining := len(requests) - requests_head
+		copy(requests[:remaining], requests[requests_head:])
+		resize(&requests, remaining)
+		requests_head = 0
+	}
+
+	sync.mutex_unlock(&requests_mutex)
+
+	for request in dropped {
+		send_error(
+			make_response_message_error(id = request.id, error = ResponseError{code = request.drop_error, message = ""}),
+			writer,
+		)
+	}
+	if len(dropped) > 0 {
+		sync.mutex_lock(&requests_mutex)
+		for request in dropped {
+			request_arena_recycle(request.arena)
+		}
+		sync.mutex_unlock(&requests_mutex)
+	}
+
+	return next, found
+}
+
+// Requires requests_mutex to be held. Marks the requests to drop, the caller answers them.
+request_drop_locked :: proc(dropped: ^[dynamic]Request) {
+	for cancel_id in deletings {
+		for i in requests_head ..< len(requests) {
+			request := &requests[i]
+			if !request.dropped && request.id == cancel_id {
+				request.dropped = true
+				request.drop_error = .RequestCancelled
+				append(dropped, request^)
+				break
+			}
+		}
+		delete_request_id(cancel_id)
+	}
+	clear(&deletings)
+
+	if len(requests) - requests_head < 2 {
+		return
+	}
+
+	newer_seen := make(map[Request_Key]struct{}, context.temp_allocator)
+	for i := len(requests) - 1; i >= requests_head; i -= 1 {
+		request := &requests[i]
+		if request.dropped || !request_is_superseded_kind(request) {
+			continue
+		}
+
+		key := Request_Key{method = request.method, document_uri = request.document_uri}
+		if key in newer_seen {
+			request.dropped = true
+			request.drop_error = .ContentModified
+			append(dropped, request^)
+		} else {
+			newer_seen[key] = {}
+		}
+	}
+}
+
+request_is_superseded_kind :: proc(request: ^Request) -> bool {
+	if request.id == nil || request.document_uri == "" {
+		return false
+	}
+
+	switch request.method {
+	case "textDocument/completion",
+	     "textDocument/signatureHelp",
+	     "textDocument/hover",
+	     "textDocument/documentHighlight",
+	     "textDocument/documentSymbol":
+		return true
+	}
+	return false
+}
+
+semantic_tokens_request_is_stale :: proc() -> bool {
+	return intrinsics.atomic_load(&latest_document_change_sequence) > active_request_sequence
 }
 
 call :: proc(value: json.Value, id: RequestId, writer: ^Writer, config: ^common.Config) {
@@ -892,6 +1100,7 @@ request_initialize :: proc(
 		Add runtime package
 	*/
 
+	indexer_ensure()
 	if base, ok := config.collections["base"]; ok {
 		indexer.runtime_package = path.join({base, "runtime"})
 		append(&indexer.builtin_packages, indexer.runtime_package)
@@ -1210,6 +1419,7 @@ notification_did_open :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
+	workspace_files_invalidate()
 	params_object, ok := params.(json.Object)
 
 	if !ok {
@@ -1259,36 +1469,52 @@ notification_did_open :: proc(
 	return .None
 }
 
+// Applies the text edits of one didChange message. The document is parsed once by did_change_finish.
+did_change_apply :: proc(params: json.Value) -> (string, common.Error) {
+	change_params: DidChangeTextDocumentParams
+
+	if unmarshal(params, change_params, context.temp_allocator) != nil {
+		return "", .ParseError
+	}
+
+	err := document_apply_changes(
+		change_params.textDocument.uri,
+		change_params.contentChanges,
+		change_params.textDocument.version,
+	)
+	return change_params.textDocument.uri, err
+}
+
 notification_did_change :: proc(
 	params: json.Value,
 	id: RequestId,
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
-	change_params: DidChangeTextDocumentParams
-
-	if unmarshal(params, change_params, context.temp_allocator) != nil {
-		return .ParseError
-	}
-
-	if err := document_apply_changes(
-		change_params.textDocument.uri,
-		change_params.contentChanges,
-		change_params.textDocument.version,
-		config,
-		writer,
-	); err != .None {
+	uri, err := did_change_apply(params)
+	if err != .None {
 		return err
 	}
 
+	did_change_finish(uri, config, writer)
+	return .None
+}
+
+request_params :: proc(value: json.Value) -> json.Value {
+	root, ok := value.(json.Object)
+	if !ok {
+		return nil
+	}
+	return root["params"]
+}
+
+did_change_finish :: proc(document_uri: string, config: ^common.Config, writer: ^Writer) {
+	if document_refresh_uri(document_uri, config, writer) != .None {
+		return
+	}
+
 	if config.enable_unused_imports_on_change {
-		document := document_get(change_params.textDocument.uri)
+		document := document_get(document_uri)
 		if document != nil {
 			check_unused_imports(document, config)
 		}
@@ -1296,14 +1522,12 @@ notification_did_change :: proc(
 	}
 
 	if config.enable_checker_on_change {
-		document := document_get(change_params.textDocument.uri)
+		document := document_get(document_uri)
 		if document != nil {
 			queue_check_request(.Changed, document.fullpath, config)
 		}
 		document_release(document)
 	}
-
-	return .None
 }
 
 notification_did_close :: proc(
@@ -1312,6 +1536,7 @@ notification_did_close :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
+	workspace_files_invalidate()
 	params_object, ok := params.(json.Object)
 
 	if !ok {
@@ -1331,12 +1556,31 @@ notification_did_close :: proc(
 	return .None
 }
 
+// Hash of the text each file was last indexed with, so a file watcher event for the same content can be skipped.
+indexed_file_hashes: map[string]u64
+
+indexed_file_hash_record :: proc(path_key: string, text_hash: u64) {
+	if _, found := indexed_file_hashes[path_key]; found {
+		indexed_file_hashes[path_key] = text_hash
+	} else {
+		indexed_file_hashes[strings.clone(path_key)] = text_hash
+	}
+}
+
+indexed_file_hash_forget :: proc(path_key: string) {
+	stored_key, _ := delete_key(&indexed_file_hashes, path_key)
+	if stored_key != "" {
+		delete(stored_key)
+	}
+}
+
 notification_did_save :: proc(
 	params: json.Value,
 	id: RequestId,
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
+	workspace_files_invalidate()
 	params_object, ok := params.(json.Object)
 
 	if !ok {
@@ -1358,6 +1602,7 @@ notification_did_save :: proc(
 	if result := index_file(uri, save_params.text); result != .None {
 		return result
 	}
+	indexed_file_hash_record(uri.path, hash.fnv64a(transmute([]u8)save_params.text))
 
 	fullpath := uri.path
 
@@ -1414,12 +1659,11 @@ request_semantic_token_full :: proc(
 	tokens_params: SemanticTokensResponseParams
 
 	if config.enable_semantic_tokens {
-		symbols, completed := resolve_entire_file_cancellable(document, semantic_tokens_request_is_stale)
+		tokens, completed := document_semantic_tokens(document, range, semantic_tokens_request_is_stale)
 		if !completed {
 			return .RequestCancelled
 		}
 
-		tokens := get_semantic_tokens(document, range, symbols)
 		tokens_params = semantic_tokens_to_response_params(tokens)
 	}
 
@@ -1457,12 +1701,11 @@ request_semantic_token_range :: proc(
 	tokens_params: SemanticTokensResponseParams
 
 	if config.enable_semantic_tokens {
-		symbols, completed := resolve_entire_file_cancellable(document, semantic_tokens_request_is_stale)
+		tokens, completed := document_semantic_tokens(document, semantic_params.range, semantic_tokens_request_is_stale)
 		if !completed {
 			return .RequestCancelled
 		}
 
-		tokens := get_semantic_tokens(document, semantic_params.range, symbols)
 		tokens_params = semantic_tokens_to_response_params(tokens)
 	}
 
@@ -1562,9 +1805,7 @@ request_inlay_hint :: proc(
 	document := document_get(inlay_params.textDocument.uri)
 	if document == nil do return .InternalError
 
-	symbols := resolve_entire_file(document)
-
-	hints, hints_ok := get_inlay_hints(document, inlay_params.range, symbols, config)
+	hints, hints_ok := document_inlay_hints(document, config)
 	if !hints_ok do return .InternalError
 
 	response := make_response_message(params = hints, id = id)
@@ -1701,13 +1942,7 @@ request_references :: proc(
 
 	reference_param: ReferenceParams
 
-	// Due to the field named `context`, we need to use json tags and this is the easiest way to handle that right now.
-	data, err := json.marshal(params_object)
-	if err != nil {
-		return .ParseError
-	}
-
-	if err := json.unmarshal(data, &reference_param, allocator = context.temp_allocator); err != nil {
+	if unmarshal(params, reference_param, context.temp_allocator) != nil {
 		return .ParseError
 	}
 
@@ -1721,7 +1956,7 @@ request_references :: proc(
 	locations, ok = get_references(
 		document,
 		reference_param.position,
-		include_declaration = reference_param.ctx.includeDeclaration,
+		include_declaration = reference_param.context_.includeDeclaration,
 	)
 
 	if !ok {
@@ -1807,6 +2042,7 @@ request_code_action :: proc(
 	if !ok {
 		return .InternalError
 	}
+	defer delete(code_actions)
 	response := make_response_message(params = code_actions, id = id)
 
 	send_response(response, writer)
@@ -1820,6 +2056,7 @@ notification_did_change_watched_files :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
+	workspace_files_invalidate()
 	params_object, ok := params.(json.Object)
 
 	if !ok {
@@ -1837,12 +2074,18 @@ notification_did_change_watched_files :: proc(
 		if change.type == cast(int)FileChangeType.Deleted {
 			if uri, ok := common.parse_uri(change.uri, context.temp_allocator); ok {
 				remove_index_file(uri)
+				indexed_file_hash_forget(uri.path)
 			}
 			package_aliases_changed = true
 		} else {
 			if uri, ok := common.parse_uri(change.uri, context.temp_allocator); ok {
 				if data, err := os.read_entire_file(uri.path, context.temp_allocator); err == nil {
-					index_file(uri, cast(string)data)
+					text_hash := hash.fnv64a(data)
+					known_hash, known := indexed_file_hashes[uri.path]
+					if !known || known_hash != text_hash {
+						index_file(uri, cast(string)data)
+						indexed_file_hash_record(uri.path, text_hash)
+					}
 				}
 			}
 			if change.type == cast(int)FileChangeType.Created {
@@ -1935,3 +2178,4 @@ request_workspace_symbols :: proc(
 request_noop :: proc(params: json.Value, id: RequestId, config: ^common.Config, writer: ^Writer) -> common.Error {
 	return .None
 }
+

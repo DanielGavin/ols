@@ -66,7 +66,7 @@ get_document_symbols :: proc(document: ^Document) -> []DocumentSymbol {
 					range:           common.Range,
 					selection_range: common.Range,
 				}
-				name_map := make(map[string]ranges)
+				name_map := make(map[string]ranges, context.temp_allocator)
 				for elem in v.elems {
 					if field_value, ok := elem.derived.(^ast.Field_Value); ok {
 						if name, ok := field_value.field.derived.(^ast.Ident); ok {

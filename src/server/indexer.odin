@@ -1,5 +1,7 @@
 package server
 
+import "base:runtime"
+
 import "core:fmt"
 import "core:strings"
 
@@ -13,7 +15,18 @@ Indexer :: struct {
 }
 
 @(thread_local)
-indexer: Indexer
+indexer: ^Indexer
+
+indexer_ensure :: proc() {
+	if indexer == nil {
+		indexer = new(Indexer, runtime.heap_allocator())
+	}
+}
+
+// Whether the package is in the index. A package counts as loaded when it was built or is $builtin.
+package_is_loaded :: proc(pkg: string) -> bool {
+	return pkg == "$builtin" || pkg in build_cache.loaded_pkgs
+}
 
 FuzzyResult :: struct {
 	symbol: Symbol,
@@ -21,7 +34,6 @@ FuzzyResult :: struct {
 }
 
 clear_index_cache :: proc() {
-	memory_index_clear_cache(&indexer.index)
 }
 
 should_skip_private_symbol :: proc(symbol: Symbol, current_pkg, current_file_uri: string) -> bool {
@@ -68,8 +80,9 @@ lookup :: proc(name: string, pkg: string, current_file: string, loc := #caller_l
 		return {}, false
 	}
 
-	current_pkg := get_package_from_filepath(current_file)
-	current_file_uri := common.create_uri(current_file, context.temp_allocator).uri
+	current_file_info := common.file_info(current_file)
+	current_pkg := current_file_info.pkg
+	current_file_uri := current_file_info.uri
 
 	if is_builtin_pkg(pkg) {
 		return lookup_builtin_symbol(name, current_pkg, current_file_uri)
@@ -80,7 +93,7 @@ lookup :: proc(name: string, pkg: string, current_file: string, loc := #caller_l
 
 @(private = "file")
 lookup_symbol :: proc(name: string, pkg: string, current_pkg: string, current_file_uri: string) -> (Symbol, bool) {
-	if symbol, ok := memory_index_lookup(&indexer.index, name, pkg); ok {
+	if symbol, ok := index_lookup(name, pkg); ok {
 		if should_skip_private_symbol(symbol, current_pkg, current_file_uri) {
 			return {}, false
 		}
@@ -88,6 +101,15 @@ lookup_symbol :: proc(name: string, pkg: string, current_pkg: string, current_fi
 	}
 
 	return {}, false
+}
+
+// The symbol in the index. A pool worker that needs a package not loaded yet notes it and gets nothing.
+index_lookup :: proc(name: string, pkg: string) -> (Symbol, bool) {
+	if pool_task_current != nil && !package_is_loaded(pkg) {
+		pool_task_note_missing_packages({pkg})
+		return {}, false
+	}
+	return memory_index_lookup(&indexer.index, name, pkg)
 }
 
 fuzzy_search :: proc(

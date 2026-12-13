@@ -173,7 +173,7 @@ run_executable :: proc(command: string, stdout: ^[]byte) -> (u32, bool, []byte) 
 	return exit_code, true, stdout[0:index]
 }
 
-search_for_odin_files :: proc(base_path: string, exclude_file: string, dir_blacklist: []string, odin_files_out: ^[dynamic]string) {
+search_for_odin_files :: proc(base_path: string, exclude_dirs: []string, dir_blacklist: []string, odin_files_out: ^[dynamic]Odin_File) {
     search_pattern := fmt.tprintf("%s\\*", base_path)
     wide_pattern := win32.utf8_to_wstring(search_pattern)
 
@@ -197,16 +197,18 @@ search_for_odin_files :: proc(base_path: string, exclude_file: string, dir_black
 				dir, _ := filepath.replace_separators(full_path, '/', context.temp_allocator)
 				dir_name := filepath.base(dir)
 
-				if !slice.contains(dir_blacklist, dir_name) {
-					search_for_odin_files(full_path, exclude_file, dir_blacklist, odin_files_out)
+				if !slice.contains(dir_blacklist, dir_name) && !dir_is_excluded(dir, exclude_dirs) {
+					search_for_odin_files(full_path, exclude_dirs, dir_blacklist, odin_files_out)
 				}
             } else {
                 if strings.has_suffix(file_name, ".odin") {
-					// doing the thing the other branch does
-					slash_path, _ := filepath.replace_separators(full_path, '/', context.temp_allocator)
-					if !strings.equal_fold(slash_path, exclude_file) {
-						append(odin_files_out, strings.clone(full_path, context.temp_allocator))
-					}
+					file_time := find_data.ftLastWriteTime
+					append(odin_files_out, Odin_File {
+						fullpath = strings.clone(full_path, context.temp_allocator),
+						size = i64(find_data.nFileSizeHigh) << 32 | i64(find_data.nFileSizeLow),
+						modification_time = i64(file_time.dwHighDateTime) << 32 | i64(file_time.dwLowDateTime),
+						is_link = find_data.dwFileAttributes & win32.FILE_ATTRIBUTE_REPARSE_POINT != 0,
+					})
                 }
             }
         }
