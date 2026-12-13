@@ -25,6 +25,11 @@ Odin_File :: struct {
 	is_link:           bool,
 }
 
+Odin_Dir :: struct {
+	fullpath:          string,
+	modification_time: i64,
+}
+
 // Whether dir is an excluded directory or lies inside one. Exclusions are lowercase with forward slashes.
 dir_is_excluded :: proc(dir: string, exclude_dirs: []string) -> bool {
 	if len(exclude_dirs) == 0 {
@@ -144,7 +149,25 @@ when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS
 		return 0, true, stdout[0:index]
 	}
 
-	search_for_odin_files :: proc(base_path: string, exclude_dirs: []string, dir_blacklist: []string, odin_files_out: ^[dynamic]Odin_File) {
+	search_for_odin_files :: proc(
+		base_path: string,
+		exclude_dirs: []string,
+		dir_blacklist: []string,
+		odin_files_out: ^[dynamic]Odin_File,
+		dirs_out: ^[dynamic]Odin_Dir = nil,
+	) {
+		if dirs_out != nil {
+			if base_info, err := os.stat(base_path, context.temp_allocator); err == nil {
+				append(
+					dirs_out,
+					Odin_Dir {
+						fullpath          = strings.clone(base_path, context.temp_allocator),
+						modification_time = time.time_to_unix_nano(base_info.modification_time),
+					},
+				)
+			}
+		}
+
 		w := os.walker_create(base_path)
 		defer os.walker_destroy(&w)
 		for info in os.walker_walk(&w) {
@@ -152,6 +175,14 @@ when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS
 				dir_name := filepath.base(info.fullpath)
 				if slice.contains(dir_blacklist, dir_name) || dir_is_excluded(info.fullpath, exclude_dirs) {
 					os.walker_skip_dir(&w)
+				} else if dirs_out != nil {
+					append(
+						dirs_out,
+						Odin_Dir {
+							fullpath          = strings.clone(info.fullpath, context.temp_allocator),
+							modification_time = time.time_to_unix_nano(info.modification_time),
+						},
+					)
 				}
 				continue
 			}

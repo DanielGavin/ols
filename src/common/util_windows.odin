@@ -173,7 +173,7 @@ run_executable :: proc(command: string, stdout: ^[]byte) -> (u32, bool, []byte) 
 	return exit_code, true, stdout[0:index]
 }
 
-search_for_odin_files :: proc(base_path: string, exclude_dirs: []string, dir_blacklist: []string, odin_files_out: ^[dynamic]Odin_File) {
+search_for_odin_files :: proc(base_path: string, exclude_dirs: []string, dir_blacklist: []string, odin_files_out: ^[dynamic]Odin_File, dirs_out: ^[dynamic]Odin_Dir = nil) {
     search_pattern := fmt.tprintf("%s\\*", base_path)
     wide_pattern := win32.utf8_to_wstring(search_pattern)
 

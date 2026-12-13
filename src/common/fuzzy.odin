@@ -212,20 +212,47 @@ fuzzy_packed_lookup :: proc(data: $A/[]$T, i: uint) -> T {
 	return (data[i >> 2] >> ((i & 3) * 2)) & 3
 }
 
+fuzzy_char_bit_table: [256]u64
+
+@(init)
+fuzzy_init_tables :: proc "contextless" () {
+	for i in 0 ..< 256 {
+		char := u8(i)
+		if char >= 'A' && char <= 'Z' {
+			char += 'a' - 'A'
+		}
+		if char >= 'a' && char <= 'z' {
+			fuzzy_char_bit_table[i] = u64(1) << u64(char - 'a')
+		} else if char >= '0' && char <= '9' {
+			fuzzy_char_bit_table[i] = u64(1) << u64(26 + char - '0')
+		} else {
+			fuzzy_char_bit_table[i] = u64(1) << u64(36 + int(char) % 28)
+		}
+	}
+}
+
 fuzzy_char_bit :: proc(char: u8) -> u64 {
-	if char >= 'a' && char <= 'z' {
-		return u64(1) << u64(char - 'a')
-	}
-	if char >= '0' && char <= '9' {
-		return u64(1) << u64(26 + char - '0')
-	}
-	return u64(1) << u64(36 + int(char) % 28)
+	return fuzzy_char_bit_table[char]
 }
 
 fuzzy_char_mask :: proc(text: string) -> u64 {
 	mask: u64
 	for i := 0; i < len(text); i += 1 {
-		mask |= fuzzy_char_bit(text[i])
+		mask |= fuzzy_char_bit_table[text[i]]
+	}
+	return mask
+}
+
+// Returns a case-insensitive 64-bit bitmask of ASCII characters in text, or ~u64(0) if any byte is non-ASCII.
+fuzzy_ascii_word_mask :: proc(text: string) -> u64 {
+	limit := min(max_word, len(text))
+	mask: u64
+	for i := 0; i < limit; i += 1 {
+		char := text[i]
+		if char >= 0x80 {
+			return ~u64(0)
+		}
+		mask |= fuzzy_char_bit_table[char]
 	}
 	return mask
 }
@@ -244,23 +271,21 @@ fuzzy_init :: proc(matcher: ^FuzzyMatcher, word: string) -> bool {
 
 	word_part := word[:matcher.word_count]
 	word_is_ascii := true
+	word_mask: u64
 	for i := 0; i < len(word_part); i += 1 {
-		if word_part[i] >= 0x80 {
+		char := word_part[i]
+		if char >= 0x80 {
 			word_is_ascii = false
 			break
 		}
+		word_mask |= fuzzy_char_bit_table[char]
+		if char >= 'A' && char <= 'Z' {
+			char += 'a' - 'A'
+		}
+		fuzzy_lower_buffer[i] = char
 	}
 
 	if word_is_ascii {
-		word_mask: u64
-		for i := 0; i < len(word_part); i += 1 {
-			char := word_part[i]
-			if char >= 'A' && char <= 'Z' {
-				char += 'a' - 'A'
-			}
-			fuzzy_lower_buffer[i] = char
-			word_mask |= fuzzy_char_bit(char)
-		}
 		if matcher.pattern_mask & ~word_mask != 0 {
 			return false
 		}

@@ -23,21 +23,14 @@ SymbolStructTag :: enum {
 	Is_Simple,
 }
 
-SymbolStructTags :: bit_set[SymbolStructTag]
+SymbolStructTags :: bit_set[SymbolStructTag; u8]
 
-SymbolStructValue :: struct {
-	names:             []string,
-	ranges:            []common.Range,
-	types:             []^ast.Expr,
-	usings:            []int,
-	from_usings:       []int,
+SymbolStructExtra :: struct {
 	unexpanded_usings: []int,
 	objc_ivars:        []int,
 	poly:              ^ast.Field_List,
 	poly_names:        []string, // The resolved names for the poly fields
-	args:              []^ast.Expr, //The arguments in the call expression for poly
-	docs:              []^ast.Comment_Group,
-	comments:          []^ast.Comment_Group,
+	args:              []^ast.Expr, // The arguments in the call expression for poly
 	where_clauses:     []^ast.Expr,
 
 	// Extra fields for embedded bit fields via usings
@@ -48,7 +41,73 @@ SymbolStructValue :: struct {
 	align:             ^ast.Expr,
 	min_field_align:   ^ast.Expr,
 	max_field_align:   ^ast.Expr,
-	tags:              SymbolStructTags,
+}
+
+SymbolStructValue :: struct {
+	names:       []string,
+	ranges:      []common.Range,
+	types:       []^ast.Expr,
+	usings:      []int,
+	from_usings: []int,
+	docs:        []^ast.Comment_Group,
+	comments:    []^ast.Comment_Group,
+	extra:       ^SymbolStructExtra,
+	tags:        SymbolStructTags,
+}
+
+struct_unexpanded_usings :: proc(v: SymbolStructValue) -> []int {
+	if v.extra == nil do return nil
+	return v.extra.unexpanded_usings
+}
+
+struct_objc_ivars :: proc(v: SymbolStructValue) -> []int {
+	if v.extra == nil do return nil
+	return v.extra.objc_ivars
+}
+
+struct_poly :: proc(v: SymbolStructValue) -> ^ast.Field_List {
+	if v.extra == nil do return nil
+	return v.extra.poly
+}
+
+struct_poly_names :: proc(v: SymbolStructValue) -> []string {
+	if v.extra == nil do return nil
+	return v.extra.poly_names
+}
+
+struct_args :: proc(v: SymbolStructValue) -> []^ast.Expr {
+	if v.extra == nil do return nil
+	return v.extra.args
+}
+
+struct_where_clauses :: proc(v: SymbolStructValue) -> []^ast.Expr {
+	if v.extra == nil do return nil
+	return v.extra.where_clauses
+}
+
+struct_backing_types :: proc(v: SymbolStructValue) -> map[int]^ast.Expr {
+	if v.extra == nil do return nil
+	return v.extra.backing_types
+}
+
+struct_bit_sizes :: proc(v: SymbolStructValue) -> map[int]^ast.Expr {
+	if v.extra == nil do return nil
+	return v.extra.bit_sizes
+}
+
+struct_align :: proc(v: SymbolStructValue) -> ^ast.Expr {
+	if v.extra == nil do return nil
+	return v.extra.align
+}
+
+struct_min_field_align :: proc(v: SymbolStructValue) -> ^ast.Expr {
+	if v.extra == nil do return nil
+	return v.extra.min_field_align
+}
+
+struct_max_field_align :: proc(v: SymbolStructValue) -> ^ast.Expr {
+	if v.extra == nil do return nil
+	return v.extra.max_field_align
 }
 
 symbol_struct_value_has_using :: proc(v: SymbolStructValue, index: int) -> bool {
@@ -61,7 +120,8 @@ symbol_struct_value_has_using :: proc(v: SymbolStructValue, index: int) -> bool 
 }
 
 symbol_struct_value_has_objc_ivar :: proc(v: SymbolStructValue, index: int) -> bool {
-	for ivar in v.objc_ivars {
+	if v.extra == nil do return false
+	for ivar in v.extra.objc_ivars {
 		if ivar == index {
 			return true
 		}
@@ -86,13 +146,13 @@ SymbolProcedureValue :: struct {
 	arg_types:          []^ast.Field,
 	orig_return_types:  []^ast.Field, //When generics have overloaded the types, we store the original version here.
 	orig_arg_types:     []^ast.Field, //When generics have overloaded the types, we store the original version here.
-	generic:            bool,
-	diverging:          bool,
+	attributes:         []^ast.Attribute,
+	where_clauses:      []^ast.Expr,
 	calling_convention: ast.Proc_Calling_Convention,
 	tags:               ast.Proc_Tags,
-	attributes:         []^ast.Attribute,
 	inlining:           ast.Proc_Inlining,
-	where_clauses:      []^ast.Expr,
+	generic:            bool,
+	diverging:          bool,
 }
 
 SymbolProcedureGroupValue :: struct {
@@ -236,7 +296,7 @@ SymbolFlag :: enum {
 	PolyType,
 }
 
-SymbolFlags :: bit_set[SymbolFlag]
+SymbolFlags :: bit_set[SymbolFlag; u16]
 
 Symbol :: struct {
 	range:       common.Range, //the range of the symbol in the file
@@ -246,18 +306,18 @@ Symbol :: struct {
 	doc:         string,
 	comment:     string,
 	signature:   string, //type signature
-	type:        SymbolType,
 	parent_name: string, // When symbol is a field, this is the name of the parent symbol it is a field of
 	type_pkg:    string,
 	type_name:   string,
+	type_expr:   ^ast.Expr,
+	value_expr:  ^ast.Expr,
 	value:       SymbolValue,
 	pointers:    int, //how many `^` are applied to the symbol
 	flags:       SymbolFlags,
-	type_expr:   ^ast.Expr,
-	value_expr:  ^ast.Expr,
+	type:        SymbolType,
 }
 
-SymbolType :: enum {
+SymbolType :: enum u8 {
 	Function      = 3,
 	Field         = 5,
 	Variable      = 6,
@@ -347,27 +407,46 @@ symbol_struct_value_builder_make_symbol_symbol_struct_value :: proc(
 	v: SymbolStructValue,
 	allocator := context.allocator,
 ) -> SymbolStructValueBuilder {
-	return SymbolStructValueBuilder {
-		symbol = symbol,
-		names = slice.to_dynamic(v.names, allocator),
-		types = slice.to_dynamic(v.types, allocator),
-		args = slice.to_dynamic(v.args, allocator),
-		ranges = slice.to_dynamic(v.ranges, allocator),
-		docs = slice.to_dynamic(v.docs, allocator),
-		comments = slice.to_dynamic(v.comments, allocator),
-		usings = slice.to_dynamic(v.usings, allocator),
+	extra := v.extra
+	b := SymbolStructValueBuilder {
+		symbol      = symbol,
+		names       = slice.to_dynamic(v.names, allocator),
+		types       = slice.to_dynamic(v.types, allocator),
+		ranges      = slice.to_dynamic(v.ranges, allocator),
+		docs        = slice.to_dynamic(v.docs, allocator),
+		comments    = slice.to_dynamic(v.comments, allocator),
+		usings      = slice.to_dynamic(v.usings, allocator),
 		from_usings = slice.to_dynamic(v.from_usings, allocator),
-		unexpanded_usings = slice.to_dynamic(v.unexpanded_usings, allocator),
-		objc_ivars = slice.to_dynamic(v.objc_ivars, allocator),
-		poly_names = slice.to_dynamic(v.poly_names, allocator),
-		backing_types = v.backing_types,
-		bit_sizes = v.bit_sizes,
-		tags = v.tags,
-		align = v.align,
-		max_field_align = v.max_field_align,
-		min_field_align = v.min_field_align,
-		where_clauses = slice.to_dynamic(v.where_clauses, allocator),
+		tags        = v.tags,
 	}
+	if extra != nil {
+		b.args = slice.to_dynamic(extra.args, allocator)
+		b.unexpanded_usings = slice.to_dynamic(extra.unexpanded_usings, allocator)
+		b.objc_ivars = slice.to_dynamic(extra.objc_ivars, allocator)
+		b.poly = extra.poly
+		b.poly_names = slice.to_dynamic(extra.poly_names, allocator)
+		b.backing_types = extra.backing_types
+		b.bit_sizes = extra.bit_sizes
+		b.align = extra.align
+		b.max_field_align = extra.max_field_align
+		b.min_field_align = extra.min_field_align
+		b.where_clauses = slice.to_dynamic(extra.where_clauses, allocator)
+	} else {
+		b.args = make([dynamic]^ast.Expr, allocator)
+		b.unexpanded_usings = make([dynamic]int, allocator)
+		b.objc_ivars = make([dynamic]int, allocator)
+		b.poly_names = make([dynamic]string, allocator)
+		b.backing_types = make(map[int]^ast.Expr, allocator)
+		b.bit_sizes = make(map[int]^ast.Expr, allocator)
+		b.where_clauses = make([dynamic]^ast.Expr, allocator)
+	}
+	if len(b.docs) == 0 && len(v.names) > 0 {
+		resize(&b.docs, len(v.names))
+	}
+	if len(b.comments) == 0 && len(v.names) > 0 {
+		resize(&b.comments, len(v.names))
+	}
+	return b
 }
 
 symbol_struct_value_builder_make :: proc {
@@ -383,26 +462,49 @@ to_symbol :: proc(b: SymbolStructValueBuilder) -> Symbol {
 }
 
 to_symbol_struct_value :: proc(b: SymbolStructValueBuilder) -> SymbolStructValue {
+	extra: ^SymbolStructExtra
+	has_extra :=
+		len(b.args) > 0 ||
+		len(b.unexpanded_usings) > 0 ||
+		len(b.objc_ivars) > 0 ||
+		b.poly != nil ||
+		len(b.poly_names) > 0 ||
+		len(b.backing_types) > 0 ||
+		len(b.bit_sizes) > 0 ||
+		b.align != nil ||
+		b.max_field_align != nil ||
+		b.min_field_align != nil ||
+		len(b.where_clauses) > 0
+	if has_extra {
+		alloc := b.names.allocator
+		if alloc.procedure == nil {
+			alloc = context.temp_allocator
+		}
+		extra = new(SymbolStructExtra, alloc)
+		extra^ = SymbolStructExtra {
+			args              = b.args[:],
+			unexpanded_usings = b.unexpanded_usings[:],
+			objc_ivars        = b.objc_ivars[:],
+			poly              = b.poly,
+			poly_names        = b.poly_names[:],
+			backing_types     = b.backing_types,
+			bit_sizes         = b.bit_sizes,
+			align             = b.align,
+			max_field_align   = b.max_field_align,
+			min_field_align   = b.min_field_align,
+			where_clauses     = b.where_clauses[:],
+		}
+	}
 	return SymbolStructValue {
-		names = b.names[:],
-		types = b.types[:],
-		ranges = b.ranges[:],
-		args = b.args[:],
-		docs = b.docs[:],
-		comments = b.comments[:],
-		usings = b.usings[:],
+		names       = b.names[:],
+		types       = b.types[:],
+		ranges      = b.ranges[:],
+		docs        = b.docs[:],
+		comments    = b.comments[:],
+		usings      = b.usings[:],
 		from_usings = b.from_usings[:],
-		unexpanded_usings = b.unexpanded_usings[:],
-		objc_ivars = b.objc_ivars[:],
-		poly = b.poly,
-		poly_names = b.poly_names[:],
-		backing_types = b.backing_types,
-		bit_sizes = b.bit_sizes,
-		align = b.align,
-		max_field_align = b.max_field_align,
-		min_field_align = b.min_field_align,
-		tags = b.tags,
-		where_clauses = b.where_clauses[:],
+		extra       = extra,
+		tags        = b.tags,
 	}
 }
 
@@ -491,17 +593,29 @@ write_symbol_struct_value :: proc(
 	for type in v.types {
 		append(&b.types, type)
 	}
-	for arg in v.args {
+	for arg in struct_args(v) {
 		append(&b.args, arg)
 	}
 	for range in v.ranges {
 		append(&b.ranges, range)
 	}
-	for doc in v.docs {
-		append(&b.docs, doc)
+	if len(v.docs) > 0 {
+		for doc in v.docs {
+			append(&b.docs, doc)
+		}
+	} else {
+		for _ in 0 ..< len(v.names) {
+			append(&b.docs, nil)
+		}
 	}
-	for comment in v.comments {
-		append(&b.comments, comment)
+	if len(v.comments) > 0 {
+		for comment in v.comments {
+			append(&b.comments, comment)
+		}
+	} else {
+		for _ in 0 ..< len(v.names) {
+			append(&b.comments, nil)
+		}
 	}
 	for u in v.from_usings {
 		if u == -1 {
@@ -510,16 +624,16 @@ write_symbol_struct_value :: proc(
 			append(&b.from_usings, u + base_index)
 		}
 	}
-	for u in v.unexpanded_usings {
+	for u in struct_unexpanded_usings(v) {
 		append(&b.unexpanded_usings, u + base_index)
 	}
-	for ivar in v.objc_ivars {
+	for ivar in struct_objc_ivars(v) {
 		append(&b.objc_ivars, ivar + base_index)
 	}
-	for k, value in v.backing_types {
+	for k, value in struct_backing_types(v) {
 		b.backing_types[k + base_index] = value
 	}
-	for k, value in v.bit_sizes {
+	for k, value in struct_bit_sizes(v) {
 		b.bit_sizes[k + base_index] = value
 	}
 	for k in v.usings {
@@ -545,11 +659,23 @@ write_symbol_bitfield_value :: proc(
 	for range in v.ranges {
 		append(&b.ranges, range)
 	}
-	for doc in v.docs {
-		append(&b.docs, doc)
+	if len(v.docs) > 0 {
+		for doc in v.docs {
+			append(&b.docs, doc)
+		}
+	} else {
+		for _ in 0 ..< len(v.names) {
+			append(&b.docs, nil)
+		}
 	}
-	for comment in v.comments {
-		append(&b.comments, comment)
+	if len(v.comments) > 0 {
+		for comment in v.comments {
+			append(&b.comments, comment)
+		}
+	} else {
+		for _ in 0 ..< len(v.names) {
+			append(&b.comments, nil)
+		}
 	}
 	b.backing_types[base_using_index] = v.backing_type
 	for bit_size, i in v.bit_sizes {
@@ -591,7 +717,7 @@ expand_usings :: proc(ast_context: ^AstContext, b: ^SymbolStructValueBuilder) {
 			if v, ok := struct_type_from_identifier(ast_context, n^); ok {
 				write_struct_type(ast_context, b, v, {}, u)
 			} else {
-				clear(&ast_context.recursion_map)
+				recursion_set_clear(&ast_context.recursion_map)
 				if symbol, ok := resolve_type_identifier(ast_context, n^); ok {
 					if v, ok := symbol.value.(SymbolStructValue); ok {
 						write_symbol_struct_value(ast_context, b, v, u)
@@ -623,7 +749,7 @@ expand_usings :: proc(ast_context: ^AstContext, b: ^SymbolStructValueBuilder) {
 				}
 			}
 		}
-		delete_key(&ast_context.recursion_map, b.types[u])
+		recursion_set_remove(&ast_context.recursion_map, b.types[u])
 	}
 }
 
@@ -685,8 +811,16 @@ append_objc_ivars :: proc(
 					append(&b.names, ivar_name)
 					append(&b.types, ivar.types[i])
 					append(&b.ranges, ivar.ranges[i])
-					append(&b.docs, ivar.docs[i])
-					append(&b.comments, ivar.comments[i])
+	if i < len(ivar.docs) {
+						append(&b.docs, ivar.docs[i])
+					} else {
+						append(&b.docs, nil)
+					}
+					if i < len(ivar.comments) {
+						append(&b.comments, ivar.comments[i])
+					} else {
+						append(&b.comments, nil)
+					}
 					append(&b.from_usings, -1)
 				}
 			}
@@ -880,28 +1014,31 @@ free_symbol :: proc(symbol: Symbol, allocator: mem.Allocator) {
 		free_ast(v.types, allocator)
 		delete(v.usings, allocator)
 		delete(v.from_usings, allocator)
-		delete(v.unexpanded_usings, allocator)
-		delete(v.objc_ivars, allocator)
-		for p in v.poly_names {
-			delete(p, allocator)
-		}
-		delete(v.poly_names, allocator)
-		free_ast(v.args, allocator)
 		free_ast(v.docs, allocator)
 		free_ast(v.comments, allocator)
-		free_ast(v.where_clauses, allocator)
-		free_ast(v.poly, allocator)
-		free_ast(v.align, allocator)
-		free_ast(v.min_field_align, allocator)
-		free_ast(v.max_field_align, allocator)
-		for _, e in v.backing_types {
-			free_ast(e, allocator)
+		if v.extra != nil {
+			delete(v.extra.unexpanded_usings, allocator)
+			delete(v.extra.objc_ivars, allocator)
+			for p in v.extra.poly_names {
+				delete(p, allocator)
+			}
+			delete(v.extra.poly_names, allocator)
+			free_ast(v.extra.args, allocator)
+			free_ast(v.extra.where_clauses, allocator)
+			free_ast(v.extra.poly, allocator)
+			free_ast(v.extra.align, allocator)
+			free_ast(v.extra.min_field_align, allocator)
+			free_ast(v.extra.max_field_align, allocator)
+			for _, e in v.extra.backing_types {
+				free_ast(e, allocator)
+			}
+			delete(v.extra.backing_types)
+			for _, e in v.extra.bit_sizes {
+				free_ast(e, allocator)
+			}
+			delete(v.extra.bit_sizes)
+			free(v.extra, allocator)
 		}
-		delete(v.backing_types)
-		for _, e in v.bit_sizes {
-			free_ast(e, allocator)
-		}
-		delete(v.bit_sizes)
 	case SymbolGenericValue:
 		free_ast(v.expr, allocator)
 		delete(v.field_names, allocator)
@@ -1126,8 +1263,16 @@ construct_struct_field_symbol :: proc(symbol: ^Symbol, parent_name: string, valu
 	symbol.name = value.names[index]
 	symbol.type = .Field
 	symbol.parent_name = parent_name
-	symbol.doc = get_comment(value.docs[index], context.temp_allocator)
-	symbol.comment = get_comment(value.comments[index], context.temp_allocator)
+	if index < len(value.docs) {
+		symbol.doc = get_comment(value.docs[index], context.temp_allocator)
+	} else {
+		symbol.doc = ""
+	}
+	if index < len(value.comments) {
+		symbol.comment = get_comment(value.comments[index], context.temp_allocator)
+	} else {
+		symbol.comment = ""
+	}
 	symbol.range = value.ranges[index]
 }
 
@@ -1140,16 +1285,32 @@ construct_bit_field_field_symbol :: proc(
 	symbol.name = value.names[index]
 	symbol.parent_name = parent_name
 	symbol.type = .Field
-	symbol.doc = get_comment(value.docs[index], context.temp_allocator)
-	symbol.comment = get_comment(value.comments[index], context.temp_allocator)
+	if index < len(value.docs) {
+		symbol.doc = get_comment(value.docs[index], context.temp_allocator)
+	} else {
+		symbol.doc = ""
+	}
+	if index < len(value.comments) {
+		symbol.comment = get_comment(value.comments[index], context.temp_allocator)
+	} else {
+		symbol.comment = ""
+	}
 	symbol.signature = get_bit_field_field_signature(value, index)
 	symbol.range = value.ranges[index]
 }
 
 construct_enum_field_symbol :: proc(symbol: ^Symbol, value: SymbolEnumValue, index: int) {
 	symbol.type = .Field
-	symbol.doc = get_comment(value.docs[index], context.temp_allocator)
-	symbol.comment = get_comment(value.comments[index], context.temp_allocator)
+	if index < len(value.docs) {
+		symbol.doc = get_comment(value.docs[index], context.temp_allocator)
+	} else {
+		symbol.doc = ""
+	}
+	if index < len(value.comments) {
+		symbol.comment = get_comment(value.comments[index], context.temp_allocator)
+	} else {
+		symbol.comment = ""
+	}
 	symbol.signature = get_enum_field_signature(value, index)
 	symbol.range = value.ranges[index]
 }

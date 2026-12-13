@@ -430,13 +430,17 @@ collect_value_decl :: proc(
 	file_tags: parser.File_Tags,
 	stmt: ^ast.Node,
 	foreign_attrs: []^ast.Attribute,
+	include_comments := true,
 ) {
 	value_decl, is_value_decl := stmt.derived.(^ast.Value_Decl)
 
 	if !is_value_decl {
 		return
 	}
-	comment, _ := get_file_comment(file, value_decl.pos.line)
+	comment: ^ast.Comment_Group
+	if include_comments {
+		comment, _ = get_file_comment(file, value_decl.pos.line)
+	}
 	attributes := merge_attributes(value_decl.attributes[:], foreign_attrs)
 
 	global_expr := GlobalExpr {
@@ -511,6 +515,7 @@ collect_when_stmt :: proc(
 	file_tags: parser.File_Tags,
 	when_decl: ^ast.When_Stmt,
 	when_expr_map: ^map[string]When_Expr,
+	include_comments := true,
 ) {
 	if when_decl.cond == nil {
 		return
@@ -520,7 +525,7 @@ collect_when_stmt :: proc(
 		return
 	}
 	if stmt, ok := get_when_block_stmt(when_decl, when_expr_map^); ok {
-		collect_when_body(exprs, file, file_tags, stmt, when_expr_map)
+		collect_when_body(exprs, file, file_tags, stmt, when_expr_map, include_comments)
 	}
 }
 
@@ -563,15 +568,16 @@ collect_when_body :: proc(
 	file_tags: parser.File_Tags,
 	block: ^ast.Block_Stmt,
 	when_expr_map: ^map[string]When_Expr,
+	include_comments := true,
 ) {
 	for stmt in block.stmts {
 		if when_stmt, ok := stmt.derived.(^ast.When_Stmt); ok {
-			collect_when_stmt(exprs, file, file_tags, when_stmt, when_expr_map)
+			collect_when_stmt(exprs, file, file_tags, when_stmt, when_expr_map, include_comments)
 		} else if foreign_decl, ok := stmt.derived.(^ast.Foreign_Block_Decl); ok {
 			if foreign_decl.body != nil {
 				if foreign_block, ok := foreign_decl.body.derived.(^ast.Block_Stmt); ok {
 					for foreign_stmt in foreign_block.stmts {
-						collect_value_decl(exprs, file, file_tags, foreign_stmt, foreign_decl.attributes[:])
+						collect_value_decl(exprs, file, file_tags, foreign_stmt, foreign_decl.attributes[:], include_comments)
 						if value_decl, ok := foreign_stmt.derived.(^ast.Value_Decl); ok {
 							register_when_consts_from_value_decl(when_expr_map, file, value_decl)
 						}
@@ -579,7 +585,7 @@ collect_when_body :: proc(
 				}
 			}
 		} else {
-			collect_value_decl(exprs, file, file_tags, stmt, {})
+			collect_value_decl(exprs, file, file_tags, stmt, {}, include_comments)
 			if value_decl, ok := stmt.derived.(^ast.Value_Decl); ok {
 				register_when_consts_from_value_decl(when_expr_map, file, value_decl)
 			}
@@ -587,7 +593,7 @@ collect_when_body :: proc(
 	}
 }
 
-collect_globals :: proc(file: ast.File) -> []GlobalExpr {
+collect_globals :: proc(file: ast.File, include_comments := true) -> []GlobalExpr {
 
 	spall.trace(#procedure, file.fullpath)
 
@@ -604,10 +610,10 @@ collect_globals :: proc(file: ast.File) -> []GlobalExpr {
 
 	for decl in file.decls {
 		if value_decl, ok := decl.derived.(^ast.Value_Decl); ok {
-			collect_value_decl(&exprs, file, file_tags, decl, {})
+			collect_value_decl(&exprs, file, file_tags, decl, {}, include_comments)
 			register_when_consts_from_value_decl(&when_expr_map, file, value_decl)
 		} else if when_decl, ok := decl.derived.(^ast.When_Stmt); ok {
-			collect_when_stmt(&exprs, file, file_tags, when_decl, &when_expr_map)
+			collect_when_stmt(&exprs, file, file_tags, when_decl, &when_expr_map, include_comments)
 		} else if foreign_decl, ok := decl.derived.(^ast.Foreign_Block_Decl); ok {
 			if foreign_decl.body == nil {
 				continue
@@ -615,7 +621,7 @@ collect_globals :: proc(file: ast.File) -> []GlobalExpr {
 
 			if block, ok := foreign_decl.body.derived.(^ast.Block_Stmt); ok {
 				for stmt in block.stmts {
-					collect_value_decl(&exprs, file, file_tags, stmt, foreign_decl.attributes[:])
+					collect_value_decl(&exprs, file, file_tags, stmt, foreign_decl.attributes[:], include_comments)
 					if value_decl, ok := stmt.derived.(^ast.Value_Decl); ok {
 						register_when_consts_from_value_decl(&when_expr_map, file, value_decl)
 					}

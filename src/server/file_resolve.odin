@@ -78,7 +78,7 @@ resolve_entire_file_internal :: proc(
 	position_context: DocumentPositionContext
 	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)
 
-	get_globals(document.ast, &ast_context)
+	get_globals(document.ast, &ast_context, include_comments = false)
 
 	ast_context.current_package = ast_context.document_package
 
@@ -108,12 +108,11 @@ resolve_decl_reset :: proc(position_context: ^DocumentPositionContext, ast_conte
 	position_context.calls = calls
 	position_context.selector_calls = selector_calls
 
-	clear(&ast_context.locals)
+	clear_local_store(&ast_context.locals)
 	add_local_group(ast_context)
 	clear(&ast_context.usings)
 	clear(&ast_context.labels)
-	clear(&ast_context.local_names_seen)
-	clear(&ast_context.generic_recursion_map)
+	recursion_set_clear(&ast_context.generic_recursion_map)
 	clear(&ast_context.call_expr_recursion_cache)
 	ast_context.call = nil
 	ast_context.value_decl = nil
@@ -176,7 +175,7 @@ resolve_entire_file_for_references :: proc(
 	position_context: DocumentPositionContext
 	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)
 
-	get_globals(document.ast, &ast_context)
+	get_globals(document.ast, &ast_context, include_comments = false)
 
 	ast_context.current_package = ast_context.document_package
 
@@ -197,7 +196,8 @@ resolve_entire_file_for_references :: proc(
 			save_unresolved = false,
 			target_name = target_name,
 		)
-		clear(&ast_context.locals)
+		clear_local_store(&ast_context.locals)
+		add_local_group(&ast_context)
 	}
 
 	return symbols

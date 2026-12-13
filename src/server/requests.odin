@@ -85,6 +85,11 @@ active_request_sequence:         int
 thread_request_main :: proc(data: rawptr) {
 	spall.thread("request")
 
+	temp_arena: virtual.Arena
+	_ = virtual.arena_init_growing(&temp_arena, 256 * mem.Kilobyte)
+	defer virtual.arena_destroy(&temp_arena)
+	context.temp_allocator = virtual.arena_allocator(&temp_arena)
+
 	request_data := cast(^RequestThreadData)data
 
 	for common.config.running {

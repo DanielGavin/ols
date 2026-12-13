@@ -134,19 +134,20 @@ resolve_poly_specialization :: proc(
 		}
 	case ^ast.Call_Expr:
 		if struct_value, ok := call_symbol.value.(SymbolStructValue); ok {
+			struct_value_args := struct_args(struct_value)
 			arg_index := 0
 			found := false
 			for arg in p.args {
 				if poly_type, ok := arg.derived.(^ast.Poly_Type); ok {
-					if poly_type.type == nil || len(struct_value.args) <= arg_index {
+					if poly_type.type == nil || len(struct_value_args) <= arg_index {
 						return false
 					}
 
-					save_poly_map(poly_type.type, struct_value.args[arg_index], poly_map)
+					save_poly_map(poly_type.type, struct_value_args[arg_index], poly_map)
 					if poly_type.specialization != nil {
 						resolve_poly_expression(
 							ast_context,
-							struct_value.args[arg_index],
+							struct_value_args[arg_index],
 							poly_type.specialization,
 							poly_map,
 						)
@@ -522,12 +523,11 @@ resolve_generic_function_ast :: proc(
 	}
 
 	raw := cast(rawptr)proc_lit
-	if _, ok := ast_context.generic_recursion_map[raw]; ok {
+	if recursion_set_add(&ast_context.generic_recursion_map, raw) {
 		return proc_symbol, true
 	}
 
-	ast_context.generic_recursion_map[raw] = {}
-	defer delete_key(&ast_context.generic_recursion_map, raw)
+	defer recursion_set_remove(&ast_context.generic_recursion_map, raw)
 
 	params: []^ast.Field
 	if proc_lit.type.params != nil {

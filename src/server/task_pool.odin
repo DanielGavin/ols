@@ -3,6 +3,8 @@ package server
 import "base:runtime"
 
 import "core:log"
+import "core:mem"
+import "core:mem/virtual"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -54,6 +56,7 @@ pool_start_locked :: proc() {
 	if task_pool.started {
 		return
 	}
+	context.allocator = runtime.heap_allocator()
 	task_pool.started = true
 	task_pool.workers = max(0, min(os.get_processor_core_count() - 1, POOL_WORKERS_MAX))
 	task_pool.pending = make([dynamic]^Pool_Task, 0, 64, runtime.heap_allocator())
@@ -69,7 +72,19 @@ pool_has_workers :: proc() -> bool {
 	return task_pool.workers > 0
 }
 
+pool_worker_count :: proc() -> int {
+	sync.lock(&task_pool.mutex)
+	defer sync.unlock(&task_pool.mutex)
+	pool_start_locked()
+	return task_pool.workers
+}
+
 pool_worker_main :: proc() {
+	temp_arena: virtual.Arena
+	_ = virtual.arena_init_growing(&temp_arena, 256 * mem.Kilobyte)
+	defer virtual.arena_destroy(&temp_arena)
+	context.temp_allocator = virtual.arena_allocator(&temp_arena)
+
 	sync.lock(&task_pool.mutex)
 	for {
 		for pool_pending_count_locked() == 0 {
@@ -79,6 +94,7 @@ pool_worker_main :: proc() {
 		sync.unlock(&task_pool.mutex)
 
 		pool_task_run(task, true)
+		virtual.arena_free_all(&temp_arena)
 
 		sync.lock(&task_pool.mutex)
 		pool_task_finish_locked(task)
@@ -143,9 +159,16 @@ pool_task_run :: proc(task: ^Pool_Task, as_worker: bool) {
 		pool_task_current = nil
 	}
 
-	mark := runtime.default_temp_allocator_temp_begin()
-	task.run(task)
-	runtime.default_temp_allocator_temp_end(mark)
+	if context.temp_allocator.procedure == virtual.arena_allocator_proc {
+		arena := cast(^virtual.Arena)context.temp_allocator.data
+		mark := virtual.arena_temp_begin(arena)
+		task.run(task)
+		virtual.arena_temp_end(mark)
+	} else {
+		mark := runtime.default_temp_allocator_temp_begin()
+		task.run(task)
+		runtime.default_temp_allocator_temp_end(mark)
+	}
 
 	indexer = previous_indexer
 	build_cache = previous_build_cache
@@ -165,6 +188,49 @@ pool_submit_async :: proc(task: ^Pool_Task, batch: ^Pool_Batch) {
 	append(&task_pool.pending, task)
 	sync.cond_broadcast(&task_pool.queued)
 	sync.unlock(&task_pool.mutex)
+}
+
+// Submits a batch of tasks to the workers without waiting. Wait with pool_wait_batch before reusing batch.
+pool_submit_batch_async :: proc(batch: ^Pool_Batch, tasks: []^Pool_Task) {
+	batch.indexer = indexer
+	batch.build_cache = build_cache
+	batch.logger = context.logger
+	for task in tasks {
+		task.batch = batch
+		task.needs_retry = false
+	}
+
+	sync.lock(&task_pool.mutex)
+	batch.remaining = len(tasks)
+	pool_start_locked()
+	for task in tasks {
+		append(&task_pool.pending, task)
+	}
+	sync.cond_broadcast(&task_pool.queued)
+	sync.unlock(&task_pool.mutex)
+}
+
+// Waits for a batch submitted with pool_submit_batch_async, helping with its remaining tasks while waiting.
+pool_wait_batch :: proc(batch: ^Pool_Batch, tasks: []^Pool_Task) {
+	sync.lock(&task_pool.mutex)
+	for batch.remaining > 0 {
+		task := pool_pop_batch_locked(batch)
+		if task != nil {
+			sync.unlock(&task_pool.mutex)
+
+			pool_task_run(task, true)
+
+			sync.lock(&task_pool.mutex)
+			pool_task_finish_locked(task)
+		} else {
+			sync.cond_wait(&batch.finished, &task_pool.mutex)
+		}
+	}
+	sync.unlock(&task_pool.mutex)
+
+	for task in tasks {
+		task.batch = nil
+	}
 }
 
 // Runs the tasks and returns when all of them are done. A task that needed a package that is not loaded

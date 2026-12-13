@@ -27,7 +27,17 @@ DocumentLocal :: struct {
 	comment:         ^ast.Comment_Group,
 }
 
-LocalGroup :: map[string][dynamic]DocumentLocal
+LocalEntry :: struct {
+	name:     string,
+	local:    DocumentLocal,
+	prev_idx: i32,
+}
+
+LocalStore :: struct {
+	entries:     [dynamic]LocalEntry,
+	scope_marks: [dynamic]int,
+	heads:       map[string]i32,
+}
 
 get_locals :: proc(ast_context: ^AstContext, position_context: ^DocumentPositionContext) {
 
@@ -65,33 +75,35 @@ store_local :: proc(
 	comment: ^ast.Comment_Group = nil,
 	initializer: ^ast.Expr = nil,
 ) {
-	local_group := get_local_group(ast_context)
-	ast_context.local_names_seen[name] = {}
-	local_stack := &local_group[name]
-
-	if local_stack == nil {
-		local_group[name] = make([dynamic]DocumentLocal, ast_context.allocator)
-		local_stack = &local_group[name]
+	prev_idx: i32 = -1
+	if existing, found := ast_context.locals.heads[name]; found {
+		prev_idx = existing
 	}
 
+	new_idx := i32(len(ast_context.locals.entries))
 	append(
-		local_stack,
-		DocumentLocal {
-			lhs = lhs,
-			rhs = rhs,
-			type_expr = type_expr,
-			value_expr = value_expr,
-			initializer = initializer,
-			offset = offset,
-			resolved_global = resolved_global,
-			local_global = local_global,
-			pkg = pkg,
-			flags = flags,
-			parameter = parameter,
-			docs = docs,
-			comment = comment,
+		&ast_context.locals.entries,
+		LocalEntry {
+			name     = name,
+			prev_idx = prev_idx,
+			local    = DocumentLocal {
+				lhs = lhs,
+				rhs = rhs,
+				type_expr = type_expr,
+				value_expr = value_expr,
+				initializer = initializer,
+				offset = offset,
+				resolved_global = resolved_global,
+				local_global = local_global,
+				pkg = pkg,
+				flags = flags,
+				parameter = parameter,
+				docs = docs,
+				comment = comment,
+			},
 		},
 	)
+	ast_context.locals.heads[name] = new_idx
 }
 
 store_label :: proc(ast_context: ^AstContext, label: ^ast.Expr) {
@@ -105,37 +117,51 @@ store_label :: proc(ast_context: ^AstContext, label: ^ast.Expr) {
 }
 
 add_local_group :: proc(ast_context: ^AstContext) {
-	append(&ast_context.locals, make(LocalGroup, 0, ast_context.allocator))
+	append(&ast_context.locals.scope_marks, len(ast_context.locals.entries))
 }
 
 pop_local_group :: proc(ast_context: ^AstContext) {
-	pop(&ast_context.locals)
+	if len(ast_context.locals.scope_marks) == 0 {
+		return
+	}
+	mark := pop(&ast_context.locals.scope_marks)
+	for i := len(ast_context.locals.entries) - 1; i >= mark; i -= 1 {
+		entry := ast_context.locals.entries[i]
+		if entry.prev_idx >= 0 {
+			ast_context.locals.heads[entry.name] = entry.prev_idx
+		} else {
+			delete_key(&ast_context.locals.heads, entry.name)
+		}
+	}
+	resize(&ast_context.locals.entries, mark)
 }
 
-get_local_group :: proc(ast_context: ^AstContext) -> ^LocalGroup {
-	if len(ast_context.locals) == 0 {
-		add_local_group(ast_context)
-	}
-	return &ast_context.locals[len(ast_context.locals) - 1]
+clear_local_store :: proc(store: ^LocalStore) {
+	clear(&store.entries)
+	clear(&store.scope_marks)
+	clear(&store.heads)
 }
 
 get_local :: proc(ast_context: ^AstContext, ident: ast.Ident) -> (DocumentLocal, bool) {
-	if ident.name not_in ast_context.local_names_seen {
+	if len(ast_context.locals.heads) == 0 {
 		return {}, false
 	}
 
-	#reverse for locals in ast_context.locals {
-		local_stack := locals[ident.name] or_continue
+	entry_idx, found := ast_context.locals.heads[ident.name]
+	if !found {
+		return {}, false
+	}
 
-		#reverse for local in local_stack {
-			// Ensure that if the identifier has a file, the local is also part of the same file
-			// and the context is in the correct package
-			correct_file := ident.pos.file == "" || local.lhs.pos.file == ident.pos.file
-			correct_package := ast_context.current_package == ast_context.document_package
-			if !correct_file || !correct_package {
-				continue
-			}
+	correct_package := ast_context.current_package == ast_context.document_package
+	if !correct_package {
+		return {}, false
+	}
 
+	for entry_idx >= 0 {
+		entry := &ast_context.locals.entries[entry_idx]
+		local := entry.local
+		correct_file := ident.pos.file == "" || local.lhs.pos.file == ident.pos.file
+		if correct_file {
 			if local.local_global {
 				return local, true
 			}
@@ -145,24 +171,25 @@ get_local :: proc(ast_context: ^AstContext, ident: ast.Ident) -> (DocumentLocal,
 				return local, true
 			}
 		}
+		entry_idx = entry.prev_idx
 	}
 
 	return {}, false
 }
 
 get_local_offset :: proc(ast_context: ^AstContext, offset: int, name: string) -> int {
-	#reverse for locals in &ast_context.locals {
-		if local_stack, ok := locals[name]; ok {
-			#reverse for local, i in local_stack {
-				if local.offset <= offset || local.local_global {
-					if i < 0 {
-						return -1
-					} else {
-						return local.offset
-					}
-				}
-			}
+	entry_idx, found := ast_context.locals.heads[name]
+	if !found {
+		return -1
+	}
+
+	for entry_idx >= 0 {
+		entry := &ast_context.locals.entries[entry_idx]
+		local := entry.local
+		if local.offset <= offset || local.local_global {
+			return local.offset
 		}
+		entry_idx = entry.prev_idx
 	}
 
 	return -1
@@ -1420,6 +1447,6 @@ get_function_locals :: proc(
 }
 
 clear_locals :: proc(ast_context: ^AstContext) {
-	clear(&ast_context.locals)
+	clear_local_store(&ast_context.locals)
 	clear(&ast_context.usings)
 }

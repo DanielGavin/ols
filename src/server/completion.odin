@@ -1255,7 +1255,7 @@ get_selector_completion :: proc(
 
 	case SymbolStructValue:
 		is_incomplete = false
-		is_objc_value := .ObjC in selector.flags || len(v.objc_ivars) > 0
+		is_objc_value := .ObjC in selector.flags || len(struct_objc_ivars(v)) > 0
 
 		// The same Objective-C type can be reached through several using paths.
 		// Resolve each type's methods only through its nearest path.
@@ -1826,9 +1826,11 @@ get_implicit_completion :: proc(
 					append_enum_completion_items(v, ast_context, position_context, results)
 					return is_incomplete
 				case SymbolStructValue:
-					if type, ok := get_field_list_type_at_index(v.poly.list, parameter_index); ok {
-						if enum_value, unwrapped_super_enum, ok := unwrap_enum(ast_context, type); ok {
-							append_enum_completion_items(enum_value, ast_context, position_context, results, unwrapped_super_enum)
+					if poly := struct_poly(v); poly != nil {
+						if type, ok := get_field_list_type_at_index(poly.list, parameter_index); ok {
+							if enum_value, unwrapped_super_enum, ok := unwrap_enum(ast_context, type); ok {
+								append_enum_completion_items(enum_value, ast_context, position_context, results, unwrapped_super_enum)
+							}
 						}
 					}
 					return is_incomplete
@@ -2108,34 +2110,32 @@ get_identifier_completion :: proc(
 		}
 	}
 
-	#reverse for local in ast_context.locals {
-		for k, v in local {
-			if position_context.global_lhs_stmt {
-				break
-			}
+	for k in ast_context.locals.heads {
+		if position_context.global_lhs_stmt {
+			break
+		}
 
-			score, ok := common.fuzzy_match(matcher, k)
-			if ok != 1 {
-				continue
-			}
+		score, ok := common.fuzzy_match(matcher, k)
+		if ok != 1 {
+			continue
+		}
 
-			local_offset := get_local_offset(ast_context, position_context.position, k)
+		local_offset := get_local_offset(ast_context, position_context.position, k)
 
-			if local_offset == -1 {
-				continue
-			}
+		if local_offset == -1 {
+			continue
+		}
 
-			reset_ast_context(ast_context)
+		reset_ast_context(ast_context)
 
-			ast_context.current_package = ast_context.document_package
+		ast_context.current_package = ast_context.document_package
 
-			ident := new_type(ast.Ident, {offset = local_offset}, {offset = local_offset}, context.temp_allocator)
-			ident.name = k
+		ident := new_type(ast.Ident, {offset = local_offset}, {offset = local_offset}, context.temp_allocator)
+		ident.name = k
 
-			if symbol, ok := resolve_type_identifier(ast_context, ident^); ok {
-				construct_ident_symbol_info(&symbol, clean_ident(ident.name), ast_context.document_package)
-				append(results, CompletionResult{score = score * 1.7, symbol = symbol})
-			}
+		if symbol, ok := resolve_type_identifier(ast_context, ident^); ok {
+			construct_ident_symbol_info(&symbol, clean_ident(ident.name), ast_context.document_package)
+			append(results, CompletionResult{score = score * 1.7, symbol = symbol})
 		}
 	}
 
@@ -2325,7 +2325,7 @@ get_qualified_union_case_name :: proc(
 	case SymbolUnionValue:
 		write_poly_names(&sb, v.poly_names)
 	case SymbolStructValue:
-		write_poly_names(&sb, v.poly_names)
+		write_poly_names(&sb, struct_poly_names(v))
 	}
 
 	return strings.to_string(sb)
@@ -2596,8 +2596,14 @@ create_enum_completion_item :: proc(
 
 	name := value.names[index]
 	label := strings.concatenate({".", name}, context.temp_allocator) if dot_before_label else name
-	doc := get_comment(value.docs[index], context.temp_allocator)
-	comment := get_comment(value.comments[index], context.temp_allocator)
+	doc := ""
+	if index < len(value.docs) {
+		doc = get_comment(value.docs[index], context.temp_allocator)
+	}
+	comment := ""
+	if index < len(value.comments) {
+		comment = get_comment(value.comments[index], context.temp_allocator)
+	}
 	documentation := build_markup_content(
 		get_enum_field_signature(value, index, !unwrapped_super_enum),
 		construct_docs(doc, comment),

@@ -360,11 +360,11 @@ struct_layout :: proc(
 	is_raw_union := .Is_Raw_Union in v.tags
 
 	min_field_align, max_field_align: i64 = 0, 0
-	if v.min_field_align != nil {
-		min_field_align = eval_const_int(ast_context, v.min_field_align, depth + 1) or_return
+	if min_align_expr := struct_min_field_align(v); min_align_expr != nil {
+		min_field_align = eval_const_int(ast_context, min_align_expr, depth + 1) or_return
 	}
-	if v.max_field_align != nil {
-		max_field_align = eval_const_int(ast_context, v.max_field_align, depth + 1) or_return
+	if max_align_expr := struct_max_field_align(v); max_align_expr != nil {
+		max_field_align = eval_const_int(ast_context, max_align_expr, depth + 1) or_return
 	}
 
 	offset, size, align: i64 = 0, 0, 1
@@ -402,8 +402,8 @@ struct_layout :: proc(
 		}
 	}
 
-	if v.align != nil {
-		align = eval_const_int(ast_context, v.align, depth + 1) or_return
+	if align_expr := struct_align(v); align_expr != nil {
+		align = eval_const_int(ast_context, align_expr, depth + 1) or_return
 	}
 	return {align_forward(size, align), align}, true
 }

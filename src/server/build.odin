@@ -14,7 +14,6 @@ import "core:odin/tokenizer"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
-import "core:thread"
 import "core:time"
 
 import "src:common"
@@ -194,39 +193,19 @@ should_collect_file :: proc(file_tags: parser.File_Tags) -> bool {
 // One source file of a package being loaded. The worker reads and parses it into its own arena;
 // the main thread collects the result in package order and then frees the arena.
 Parse_Job :: struct {
+	task:         Pool_Task,
 	fullpath:     string,
 	uri:          common.Uri,
 	arena:        virtual.Arena,
 	file:         ast.File,
-	source:       []u8,
 	content_hash: u64,
 	read_error:   string,
 	parsed:       bool,
 	messages:     [dynamic]string,
-	done:         bool,
 }
-
-Parse_Pool :: struct {
-	pool:    thread.Pool,
-	running: bool,
-}
-
-// Each thread that loads packages gets its own pool, so the test runner threads do not share one.
-@(thread_local)
-index_parse_pool: Parse_Pool
 
 // How many files per thread a batch parses ahead of the collection.
 PARSE_WINDOW_PER_THREAD :: 2
-
-parse_pool_start :: proc() {
-	if index_parse_pool.running {
-		return
-	}
-	thread_count := max(1, min(os.get_processor_core_count(), 16))
-	thread.pool_init(&index_parse_pool.pool, runtime.heap_allocator(), thread_count)
-	thread.pool_start(&index_parse_pool.pool)
-	index_parse_pool.running = true
-}
 
 parse_job_log_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {
 	job := cast(^Parse_Job)context.user_ptr
@@ -235,16 +214,16 @@ parse_job_log_handler :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {
 
 // Runs on a worker thread. It must not touch the index or the thread local caches.
 parse_job_run :: proc(job: ^Parse_Job) {
-	data, read_err := os.read_entire_file(job.fullpath, runtime.heap_allocator())
-	if read_err != nil {
-		job.read_error = fmt.aprintf("%v", read_err)
-		return
-	}
-	job.source = data
-	job.content_hash = file_content_hash(string(data))
-
 	_ = virtual.arena_init_growing(&job.arena, PARSE_ARENA_BLOCK_SIZE)
 	arena_allocator := virtual.arena_allocator(&job.arena)
+
+	data, read_err := os.read_entire_file(job.fullpath, arena_allocator)
+	if read_err != nil {
+		job.read_error = fmt.aprintf("%v", read_err, allocator = runtime.heap_allocator())
+		return
+	}
+	job.content_hash = file_content_hash(string(data))
+	job.messages = make([dynamic]string, arena_allocator)
 
 	context.allocator = arena_allocator
 	context.user_ptr = job
@@ -277,8 +256,8 @@ parse_job_run :: proc(job: ^Parse_Job) {
 	job.parsed = parse_file(&p, &job.file)
 }
 
-parse_job_task :: proc(task: thread.Task) {
-	job := cast(^Parse_Job)task.data
+parse_job_task :: proc(task: ^Pool_Task) {
+	job := cast(^Parse_Job)task
 	parse_job_run(job)
 }
 
@@ -290,7 +269,7 @@ parse_job_collect :: proc(job: ^Parse_Job) {
 
 	if job.read_error != "" {
 		log.errorf("failed to read entire file for indexing %v: %v", job.fullpath, job.read_error)
-		delete(job.read_error)
+		delete(job.read_error, runtime.heap_allocator())
 	} else if !job.parsed {
 		if !is_ols_builtin_file(job.fullpath) {
 			log.errorf("error in parse file for indexing %v", job.fullpath)
@@ -301,7 +280,65 @@ parse_job_collect :: proc(job: ^Parse_Job) {
 	}
 
 	virtual.arena_destroy(&job.arena)
-	delete(job.source, runtime.heap_allocator())
+}
+
+Package_Files :: struct {
+	pkg_name: string,
+	files:    []string,
+}
+
+// Loads packages whose .odin file lists were already discovered by a directory walk.
+try_build_packages_with_files :: proc(packages: []Package_Files) {
+	spall.trace(#procedure)
+
+	if len(packages) == 0 {
+		return
+	}
+	if pool_task_current != nil {
+		names := make([]string, len(packages), context.temp_allocator)
+		for entry, i in packages {
+			names[i] = entry.pkg_name
+		}
+		pool_task_note_missing_packages(names)
+		return
+	}
+
+	batch_names := make(map[string]struct{}, len(packages), context.temp_allocator)
+	jobs := make([dynamic]^Parse_Job, 0, len(packages) * 2, context.temp_allocator)
+
+	for entry in packages {
+		if entry.pkg_name in build_cache.loaded_pkgs || entry.pkg_name in batch_names {
+			continue
+		}
+		batch_names[entry.pkg_name] = {}
+
+		for fullpath in entry.files {
+			if skip_file(filepath.base(fullpath)) {
+				continue
+			}
+
+			job := new(Parse_Job, context.temp_allocator)
+			job.task.run = parse_job_task
+			job.fullpath = fullpath
+			job.uri = common.create_uri(fullpath, context.temp_allocator)
+			append(&jobs, job)
+		}
+	}
+
+	if len(jobs) > 1 {
+		collect_parse_jobs_parallel(jobs[:])
+	} else {
+		for job in jobs {
+			parse_job_run(job)
+			parse_job_collect(job)
+		}
+	}
+
+	for pkg_name in batch_names {
+		build_cache.loaded_pkgs[strings.clone(pkg_name, indexer.index.collection.allocator)] = PackageCacheInfo {
+			timestamp = time.now(),
+		}
+	}
 }
 
 // Loads the packages that are not loaded yet. Files are read and parsed on the thread pool,
@@ -335,6 +372,7 @@ try_build_packages :: proc(pkg_names: []string) {
 			}
 
 			job := new(Parse_Job, context.temp_allocator)
+			job.task.run = parse_job_task
 			job.fullpath = fullpath
 			job.uri = common.create_uri(fullpath, context.temp_allocator)
 			append(&jobs, job)
@@ -342,7 +380,6 @@ try_build_packages :: proc(pkg_names: []string) {
 	}
 
 	if len(jobs) > 1 {
-		parse_pool_start()
 		collect_parse_jobs_parallel(jobs[:])
 	} else {
 		for job in jobs {
@@ -359,30 +396,68 @@ try_build_packages :: proc(pkg_names: []string) {
 }
 
 collect_parse_jobs_parallel :: proc(jobs: []^Parse_Job) {
-	window := PARSE_WINDOW_PER_THREAD * len(index_parse_pool.pool.threads)
+	if !pool_has_workers() {
+		for job in jobs {
+			parse_job_run(job)
+			parse_job_collect(job)
+		}
+		return
+	}
 
-	submitted := 0
-	for collected := 0; collected < len(jobs); collected += 1 {
-		for submitted < len(jobs) && submitted - collected < window {
-			thread.pool_add_task(&index_parse_pool.pool, runtime.heap_allocator(), parse_job_task, jobs[submitted], submitted)
-			submitted += 1
+	window := PARSE_WINDOW_PER_THREAD * max(1, pool_worker_count())
+	batches: [2]Pool_Batch
+	task_lists: [2][dynamic]^Pool_Task
+	task_lists[0] = make([dynamic]^Pool_Task, 0, window, context.temp_allocator)
+	task_lists[1] = make([dynamic]^Pool_Task, 0, window, context.temp_allocator)
+
+	ranges: [2][2]int
+	has_batch: [2]bool
+
+	submit_window :: proc(
+		jobs: []^Parse_Job,
+		start: int,
+		window: int,
+		batch: ^Pool_Batch,
+		tasks: ^[dynamic]^Pool_Task,
+		range: ^[2]int,
+	) -> bool {
+		if start >= len(jobs) {
+			return false
+		}
+		end := min(start + window, len(jobs))
+		clear(tasks)
+		for i in start ..< end {
+			append(tasks, &jobs[i].task)
+		}
+		range^ = {start, end}
+		pool_submit_batch_async(batch, tasks[:])
+		return true
+	}
+
+	next_start := 0
+	slot := 0
+	has_batch[0] = submit_window(jobs, next_start, window, &batches[0], &task_lists[0], &ranges[0])
+	if has_batch[0] {
+		next_start = ranges[0][1]
+	}
+
+	for has_batch[slot] {
+		other := 1 - slot
+		if next_start < len(jobs) {
+			has_batch[other] = submit_window(jobs, next_start, window, &batches[other], &task_lists[other], &ranges[other])
+			if has_batch[other] {
+				next_start = ranges[other][1]
+			}
+		} else {
+			has_batch[other] = false
 		}
 
-		for !jobs[collected].done {
-			for {
-				task, got_task := thread.pool_pop_done(&index_parse_pool.pool)
-				if !got_task {
-					break
-				}
-				finished := cast(^Parse_Job)task.data
-				finished.done = true
-			}
-			if !jobs[collected].done {
-				time.sleep(20 * time.Microsecond)
-			}
+		pool_wait_batch(&batches[slot], task_lists[slot][:])
+		for i in ranges[slot][0] ..< ranges[slot][1] {
+			parse_job_collect(jobs[i])
 		}
-
-		parse_job_collect(jobs[collected])
+		has_batch[slot] = false
+		slot = other
 	}
 }
 

@@ -2,6 +2,7 @@ package server
 
 import "base:runtime"
 
+import "core:hash"
 import "core:odin/ast"
 import "core:odin/tokenizer"
 import "core:slice"
@@ -39,10 +40,44 @@ AnalysisDecl :: struct {
 }
 
 DocumentAnalysis :: struct {
-	valid: bool,
-	text:  []u8, // the text the declarations were analysed from
-	env:   []u8, // everything a declaration can observe other than its own text
-	decls: []AnalysisDecl,
+	valid:            bool,
+	parse_generation: u64,
+	index_generation: int,
+	config_signature: u64,
+	text:             []u8, // the text the declarations were analysed from
+	env:              []u8, // everything a declaration can observe other than its own text
+	decls:            []AnalysisDecl,
+	full_tokens:      []SemanticToken, // cached merged tokens for full-file requests
+	has_full_tokens:  bool,
+}
+
+analysis_config_signature :: proc(config: ^common.Config) -> u64 {
+	h: u64 = 14695981039346656037
+	mix_bytes :: proc(h: ^u64, data: []u8) {
+		for b in data {
+			h^ = (h^ ~ u64(b)) * 1099511628211
+		}
+		h^ = (h^ ~ 0xff) * 1099511628211
+	}
+	mix_bytes(&h, transmute([]u8)config.profile.os)
+	mix_bytes(&h, transmute([]u8)config.profile.arch)
+	mix_bytes(&h, transmute([]u8)config.builtin_path)
+	flags: u64
+	flags |= u64(config.struct_fields_underscore_visibility) << 8
+	if config.enable_inlay_hints_params do flags |= 1 << 0
+	if config.enable_inlay_hints_default_params do flags |= 1 << 1
+	if config.enable_inlay_hints_implicit_return do flags |= 1 << 2
+	if config.enable_inlay_hints_optional_result do flags |= 1 << 3
+	if config.enable_inlay_hints_variable_types do flags |= 1 << 4
+	h = (h ~ flags) * 1099511628211
+	// Order-independent XOR/sum over defines map so iteration order does not affect signature.
+	defines_mix: u64
+	for key, value in config.profile.defines {
+		entry := hash.fnv64a(transmute([]u8)key) * 1099511628211 ~ hash.fnv64a(transmute([]u8)value)
+		defines_mix += entry
+	}
+	h = (h ~ defines_mix) * 1099511628211
+	return h
 }
 
 // Byte offset where the line containing offset starts.
@@ -207,6 +242,7 @@ document_analysis_destroy :: proc(analysis: ^DocumentAnalysis) {
 	delete(analysis.decls, allocator)
 	delete(analysis.text, allocator)
 	delete(analysis.env, allocator)
+	delete(analysis.full_tokens, allocator)
 	analysis^ = {}
 }
 
@@ -273,9 +309,19 @@ analysis_decl_tokens :: proc(
 // which case the previous analysis is left as it was. Resolving can index packages that were not loaded yet; when that
 // happens the analysis is redone once, so that the next request can reuse it.
 document_analysis_refresh :: proc(document: ^Document, config: ^common.Config, should_cancel: ResolveCancelProc) -> bool {
+	analysis := &document.analysis
+	config_sig := analysis_config_signature(config)
+	if analysis.valid &&
+	   document.ast.syntax_error_count == 0 &&
+	   analysis.parse_generation == document.parse_generation &&
+	   analysis.index_generation == index_generation &&
+	   analysis.config_signature == config_sig {
+		return true
+	}
+
 	for _ in 0 ..< 2 {
 		index_generation_start := index_generation
-		if !analysis_refresh_once(document, config, should_cancel) {
+		if !analysis_refresh_once(document, config, config_sig, should_cancel) {
 			return false
 		}
 		if index_generation == index_generation_start {
@@ -285,7 +331,7 @@ document_analysis_refresh :: proc(document: ^Document, config: ^common.Config, s
 	return true
 }
 
-analysis_refresh_once :: proc(document: ^Document, config: ^common.Config, should_cancel: ResolveCancelProc) -> bool {
+analysis_refresh_once :: proc(document: ^Document, config: ^common.Config, config_sig: u64, should_cancel: ResolveCancelProc) -> bool {
 	spall.trace(#procedure, document.fullpath)
 
 	src := document.ast.src
@@ -296,6 +342,9 @@ analysis_refresh_once :: proc(document: ^Document, config: ^common.Config, shoul
 	analysis := &document.analysis
 	reusable := analysis.valid && document.ast.syntax_error_count == 0 && env == string(analysis.env)
 	if reusable && src == string(analysis.text) {
+		analysis.parse_generation = document.parse_generation
+		analysis.index_generation = index_generation_start
+		analysis.config_signature = config_sig
 		return true
 	}
 
@@ -335,7 +384,7 @@ analysis_refresh_once :: proc(document: ^Document, config: ^common.Config, shoul
 	)
 	position_context: DocumentPositionContext
 	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)
-	get_globals(document.ast, &ast_context)
+	get_globals(document.ast, &ast_context, include_comments = false)
 	ast_context.current_package = ast_context.document_package
 
 	heap := runtime.heap_allocator()
@@ -379,6 +428,9 @@ analysis_refresh_once :: proc(document: ^Document, config: ^common.Config, shoul
 	delete(old_decls, heap)
 	delete(analysis.text, heap)
 	delete(analysis.env, heap)
+	delete(analysis.full_tokens, heap)
+	analysis.full_tokens = nil
+	analysis.has_full_tokens = false
 
 	analysis.decls = new_decls
 	analysis.text = make([]u8, len(src), heap)
@@ -386,6 +438,9 @@ analysis_refresh_once :: proc(document: ^Document, config: ^common.Config, shoul
 	analysis.env = make([]u8, len(env), heap)
 	copy(analysis.env, env)
 	analysis.valid = document.ast.syntax_error_count == 0 && index_generation == index_generation_start
+	analysis.parse_generation = document.parse_generation
+	analysis.index_generation = index_generation_start
+	analysis.config_signature = config_sig
 	return true
 }
 
@@ -405,6 +460,16 @@ document_semantic_tokens :: proc(
 	if !document_analysis_refresh(document, &common.config, should_cancel) {
 		return nil, false
 	}
+
+	if range.start.line <= 0 && range.end.line >= 1_000_000 {
+		analysis := &document.analysis
+		if !analysis.has_full_tokens {
+			analysis.full_tokens = analysis_semantic_tokens_merge(document, analysis.decls, range, runtime.heap_allocator())
+			analysis.has_full_tokens = true
+		}
+		return analysis.full_tokens, true
+	}
+
 	return analysis_semantic_tokens_merge(document, document.analysis.decls, range, context.temp_allocator), true
 }
 

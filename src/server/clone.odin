@@ -12,11 +12,17 @@ import "core:strings"
 // Nodes and copied text go to `allocator`. Interned strings go to `persistent`,
 // because the unique string map outlives any one clone.
 Clone_Context :: struct {
-	allocator:      mem.Allocator,
-	persistent:     mem.Allocator,
-	unique_strings: ^map[string]string, // nil: no interning
-	file_path:      string, // interned path stamped on every node; "" copies each node's own path
-	drop_literals:  bool, // leave out the elements of long literals whose length is not inferred
+	allocator:           mem.Allocator,
+	persistent:          mem.Allocator,
+	unique_strings:      ^map[string]string, // nil: no interning
+	file_path:           string, // interned path stamped on every node; "" copies each node's own path
+	drop_literals:       bool, // leave out the elements of long literals whose length is not inferred
+	package_map:         ^map[string]string, // nil: no inline package alias replacement
+	interned_idents:     ^map[string]^ast.Ident, // per-file ident deduplication; nil: disabled
+	interned_directives: ^map[string]^ast.Basic_Directive, // per-file directive deduplication; nil: disabled
+	interned_implicits:  ^map[string]^ast.Implicit, // per-file implicit (`context`) deduplication; nil: disabled
+	no_alias:            bool, // true when cloning names/fields that must not undergo package alias replacement
+	no_intern:           bool, // true when cloning declaration names whose per-node pos must stay distinct
 }
 
 // Long tables are the bulk of a generated package, and the index only needs their type.
@@ -205,12 +211,38 @@ clone_node_in :: proc(node: ^ast.Node, c: ^Clone_Context) -> ^ast.Node {
 	case ^ast.Bad_Expr:
 		return clone_struct(n, c)
 	case ^ast.Ident:
+		name := n.name
+		if !c.no_alias && c.package_map != nil {
+			if package_name, ok := c.package_map^[name]; ok {
+				name = package_name
+			}
+		}
+		interned_name := intern_string(name, c)
+		if !c.no_intern && c.interned_idents != nil {
+			if cached, ok := c.interned_idents^[interned_name]; ok {
+				return cached
+			}
+			res := clone_struct(n, c)
+			res.name = interned_name
+			c.interned_idents^[interned_name] = res
+			return res
+		}
 		res := clone_struct(n, c)
-		res.name = intern_string(n.name, c)
+		res.name = interned_name
 		return res
 	case ^ast.Implicit:
+		interned_text := intern_string(n.tok.text, c)
+		if !c.no_intern && c.interned_implicits != nil {
+			if cached, ok := c.interned_implicits^[interned_text]; ok {
+				return cached
+			}
+			res := clone_struct(n, c)
+			res.tok.text = interned_text
+			c.interned_implicits^[interned_text] = res
+			return res
+		}
 		res := clone_struct(n, c)
-		res.tok.text = intern_string(n.tok.text, c)
+		res.tok.text = interned_text
 		return res
 	case ^ast.Undef:
 		return clone_struct(n, c)
@@ -219,8 +251,18 @@ clone_node_in :: proc(node: ^ast.Node, c: ^Clone_Context) -> ^ast.Node {
 		res.tok.text = intern_string(n.tok.text, c)
 		return res
 	case ^ast.Basic_Directive:
+		interned_name := intern_string(n.name, c)
+		if !c.no_intern && c.interned_directives != nil {
+			if cached, ok := c.interned_directives^[interned_name]; ok {
+				return cached
+			}
+			res := clone_struct(n, c)
+			res.name = interned_name
+			c.interned_directives^[interned_name] = res
+			return res
+		}
 		res := clone_struct(n, c)
-		res.name = intern_string(n.name, c)
+		res.name = interned_name
 		return res
 	case ^ast.Ellipsis:
 		res := clone_struct(n, c)
@@ -248,7 +290,10 @@ clone_node_in :: proc(node: ^ast.Node, c: ^Clone_Context) -> ^ast.Node {
 	case ^ast.Selector_Expr:
 		res := clone_struct(n, c)
 		res.expr = clone_expr_in(n.expr, c)
+		prev_alias := c.no_alias
+		c.no_alias = true
 		res.field = auto_cast clone_node_in(n.field, c)
+		c.no_alias = prev_alias
 		return res
 	case ^ast.Selector_Call_Expr:
 		res := clone_struct(n, c)
@@ -257,7 +302,10 @@ clone_node_in :: proc(node: ^ast.Node, c: ^Clone_Context) -> ^ast.Node {
 		return res
 	case ^ast.Implicit_Selector_Expr:
 		res := clone_struct(n, c)
+		prev_alias := c.no_alias
+		c.no_alias = true
 		res.field = auto_cast clone_node_in(n.field, c)
+		c.no_alias = prev_alias
 		return res
 	case ^ast.Slice_Expr:
 		res := clone_struct(n, c)
@@ -306,13 +354,22 @@ clone_node_in :: proc(node: ^ast.Node, c: ^Clone_Context) -> ^ast.Node {
 		res.poly_params = auto_cast clone_node_in(n.poly_params, c)
 		res.align = clone_expr_in(n.align, c)
 		res.fields = auto_cast clone_node_in(n.fields, c)
+		prev_alias := c.no_alias
+		c.no_alias = true
 		res.where_clauses = clone_array_in(n.where_clauses, c)
+		c.no_alias = prev_alias
 		res.max_field_align = clone_expr_in(n.max_field_align, c)
 		res.min_field_align = clone_expr_in(n.min_field_align, c)
 		return res
 	case ^ast.Field:
 		res := clone_struct(n, c)
+		prev_alias := c.no_alias
+		prev_intern := c.no_intern
+		c.no_alias = true
+		c.no_intern = true
 		res.names = clone_array_in(n.names, c)
+		c.no_alias = prev_alias
+		c.no_intern = prev_intern
 		res.type = clone_expr_in(n.type, c)
 		res.default_value = clone_expr_in(n.default_value, c)
 		res.docs = clone_comment_group_in(n.docs, c)
@@ -324,7 +381,16 @@ clone_node_in :: proc(node: ^ast.Node, c: ^Clone_Context) -> ^ast.Node {
 		return res
 	case ^ast.Field_Value:
 		res := clone_struct(n, c)
-		res.field = clone_expr_in(n.field, c)
+		if n.field != nil {
+			if _, is_ident := n.field.derived.(^ast.Ident); is_ident {
+				prev_alias := c.no_alias
+				c.no_alias = true
+				res.field = clone_expr_in(n.field, c)
+				c.no_alias = prev_alias
+			} else {
+				res.field = clone_expr_in(n.field, c)
+			}
+		}
 		res.value = clone_expr_in(n.value, c)
 		return res
 	case ^ast.Union_Type:
@@ -332,7 +398,10 @@ clone_node_in :: proc(node: ^ast.Node, c: ^Clone_Context) -> ^ast.Node {
 		res.poly_params = auto_cast clone_node_in(n.poly_params, c)
 		res.align = clone_expr_in(n.align, c)
 		res.variants = clone_array_in(n.variants, c)
+		prev_alias := c.no_alias
+		c.no_alias = true
 		res.where_clauses = clone_array_in(n.where_clauses, c)
+		c.no_alias = prev_alias
 		return res
 	case ^ast.Enum_Type:
 		res := clone_struct(n, c)
@@ -372,7 +441,13 @@ clone_node_in :: proc(node: ^ast.Node, c: ^Clone_Context) -> ^ast.Node {
 		return res
 	case ^ast.Poly_Type:
 		res := clone_struct(n, c)
+		prev_alias := c.no_alias
+		prev_intern := c.no_intern
+		c.no_alias = true
+		c.no_intern = true
 		res.type = auto_cast clone_node_in(n.type, c)
+		c.no_alias = prev_alias
+		c.no_intern = prev_intern
 		res.specialization = clone_expr_in(n.specialization, c)
 		return res
 	case ^ast.Proc_Group:
@@ -391,7 +466,10 @@ clone_node_in :: proc(node: ^ast.Node, c: ^Clone_Context) -> ^ast.Node {
 		res := clone_struct(n, c)
 		res.type = auto_cast clone_node_in(n.type, c)
 		res.body = nil
+		prev_alias := c.no_alias
+		c.no_alias = true
 		res.where_clauses = clone_array_in(n.where_clauses, c)
+		c.no_alias = prev_alias
 		return res
 	case ^ast.Helper_Type:
 		res := clone_struct(n, c)
@@ -438,7 +516,13 @@ clone_node_in :: proc(node: ^ast.Node, c: ^Clone_Context) -> ^ast.Node {
 		return res
 	case ^ast.Bit_Field_Field:
 		res := clone_struct(n, c)
+		prev_alias := c.no_alias
+		prev_intern := c.no_intern
+		c.no_alias = true
+		c.no_intern = true
 		res.name = clone_expr_in(n.name, c)
+		c.no_alias = prev_alias
+		c.no_intern = prev_intern
 		res.type = clone_expr_in(n.type, c)
 		res.bit_size = clone_expr_in(n.bit_size, c)
 		res.docs = clone_comment_group_in(n.docs, c)

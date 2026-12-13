@@ -65,6 +65,10 @@ Method :: struct {
 
 SymbolPackage :: struct {
 	symbols:            map[string]^Symbol, // symbols live in their file's arena
+	search_names:       [dynamic]string, // flat SoA view of symbols for fast fuzzy scanning
+	search_masks:       [dynamic]u64,
+	search_symbols:     [dynamic]^Symbol,
+	search_dirty:       bool,
 	objc_structs:       map[string]ObjcStruct, //mapping from struct name to function
 	methods:            map[Method][dynamic]^Symbol, // entries point at symbols owned by their file's arena
 	imports:            [dynamic]string, //Used for references to figure whether the package is even able to reference the symbol
@@ -130,6 +134,9 @@ delete_symbol_package :: proc(pkg: SymbolPackage, allocator := context.allocator
 	spall.trace(#procedure)
 
 	delete(pkg.symbols)
+	delete(pkg.search_names)
+	delete(pkg.search_masks)
+	delete(pkg.search_symbols)
 
 	for _, vec in pkg.methods {
 		delete(vec)
@@ -185,6 +192,7 @@ indexed_file_remove :: proc(collection: ^SymbolCollection, uri: string) {
 		pkg := package_get(collection, key.pkg) or_continue
 		if symbol, ok := pkg.symbols[key.name]; ok && symbol.uri == uri {
 			delete_key(&pkg.symbols, key.name)
+			pkg.search_dirty = true
 		}
 	}
 
@@ -271,7 +279,6 @@ collect_procedure_fields :: proc(
 	if return_list != nil {
 		for ret in return_list.list {
 			cloned := cast(^ast.Field)clone_in(ret, &collection.clone)
-			replace_package_alias(cloned, package_map, collection)
 			append(&returns, cloned)
 		}
 	}
@@ -279,28 +286,34 @@ collect_procedure_fields :: proc(
 	if arg_list != nil {
 		for arg in arg_list.list {
 			cloned := cast(^ast.Field)clone_in(arg, &collection.clone)
-			replace_package_alias(cloned, package_map, collection)
 			append(&args, cloned)
 		}
 	}
 
+	prev_no_alias := collection.clone.no_alias
+	collection.clone.no_alias = true
 	for attr in attributes {
 		cloned := cast(^ast.Attribute)clone_in(attr, &collection.clone)
 		append(&attrs, cloned)
 	}
+	cloned_where_clauses := clone_in(where_clauses, &collection.clone)
+	collection.clone.no_alias = prev_no_alias
+
+	return_types := clone_slice(returns[:], collection)
+	arg_types := clone_slice(args[:], collection)
 
 	value := SymbolProcedureValue {
-		return_types       = clone_slice(returns[:], collection),
-		orig_return_types  = clone_slice(returns[:], collection),
-		arg_types          = clone_slice(args[:], collection),
-		orig_arg_types     = clone_slice(args[:], collection),
+		return_types       = return_types,
+		orig_return_types  = return_types,
+		arg_types          = arg_types,
+		orig_arg_types     = arg_types,
 		generic            = is_procedure_generic(proc_type),
 		diverging          = proc_type.diverging,
 		calling_convention = clone_calling_convention(proc_type.calling_convention, &collection.clone),
 		tags               = proc_type.tags,
 		attributes         = clone_slice(attrs[:], collection),
 		inlining           = inlining,
-		where_clauses      = clone_in(where_clauses, &collection.clone),
+		where_clauses      = cloned_where_clauses,
 	}
 
 	return value
@@ -308,7 +321,14 @@ collect_procedure_fields :: proc(
 
 // The comment groups belong to the parsed file, which is freed after collection, so each one is copied.
 clone_comment_groups :: proc(groups: []^ast.Comment_Group, collection: ^SymbolCollection) -> []^ast.Comment_Group {
-	if len(groups) == 0 {
+	has_any := false
+	for group in groups {
+		if group != nil {
+			has_any = true
+			break
+		}
+	}
+	if !has_any {
 		return nil
 	}
 	res := make([]^ast.Comment_Group, len(groups), collection.clone.allocator)
@@ -316,6 +336,20 @@ clone_comment_groups :: proc(groups: []^ast.Comment_Group, collection: ^SymbolCo
 		res[i] = clone_in(group, &collection.clone)
 	}
 	return res
+}
+
+clone_non_nil_slice :: proc(source: []^$T, collection: ^SymbolCollection) -> []^T {
+	has_any := false
+	for item in source {
+		if item != nil {
+			has_any = true
+			break
+		}
+	}
+	if !has_any {
+		return nil
+	}
+	return slice.clone(source, collection.clone.allocator)
 }
 
 // Copies a temp-allocated slice into the current file's arena, so the arena holds no growth slack.
@@ -342,7 +376,6 @@ collect_struct_fields :: proc(
 				append(&b.names, get_index_unique_string(collection, ident.name))
 
 				cloned := clone_in(field.type, &collection.clone)
-				replace_package_alias(cloned, package_map, collection)
 				append(&b.types, cloned)
 
 				if .Using in field.flags {
@@ -362,9 +395,6 @@ collect_struct_fields :: proc(
 	b.align = clone_in(struct_type.align, &collection.clone)
 	b.max_field_align = clone_in(struct_type.max_field_align, &collection.clone)
 	b.min_field_align = clone_in(struct_type.min_field_align, &collection.clone)
-	replace_package_alias(b.align, package_map, collection)
-	replace_package_alias(b.max_field_align, package_map, collection)
-	replace_package_alias(b.min_field_align, package_map, collection)
 	if struct_type.is_all_or_none {
 		b.tags |= {.Is_All_Or_None}
 	}
@@ -382,27 +412,36 @@ collect_struct_fields :: proc(
 	}
 
 	b.poly = cast(^ast.Field_List)clone_in(struct_type.poly_params, &collection.clone)
-	replace_package_alias(b.poly, package_map, collection)
+	prev_no_alias := collection.clone.no_alias
+	collection.clone.no_alias = true
 	for clause in struct_type.where_clauses {
 		append(&b.where_clauses, clone_in(clause, &collection.clone))
 	}
+	collection.clone.no_alias = prev_no_alias
 
 	value := to_symbol_struct_value(b)
+	extra: ^SymbolStructExtra
+	if value.extra != nil {
+		extra = new(SymbolStructExtra, collection.clone.allocator)
+		extra^ = SymbolStructExtra {
+			unexpanded_usings = clone_slice(value.extra.unexpanded_usings, collection),
+			where_clauses     = clone_slice(value.extra.where_clauses, collection),
+			poly              = value.extra.poly,
+			align             = value.extra.align,
+			max_field_align   = value.extra.max_field_align,
+			min_field_align   = value.extra.min_field_align,
+		}
+	}
 	return SymbolStructValue {
-		names             = clone_slice(value.names, collection),
-		ranges            = clone_slice(value.ranges, collection),
-		types             = clone_slice(value.types, collection),
-		usings            = clone_slice(value.usings, collection),
-		from_usings       = clone_slice(value.from_usings, collection),
-		unexpanded_usings = clone_slice(value.unexpanded_usings, collection),
-		docs              = clone_slice(value.docs, collection),
-		comments          = clone_slice(value.comments, collection),
-		where_clauses     = clone_slice(value.where_clauses, collection),
-		poly              = value.poly,
-		align             = value.align,
-		max_field_align   = value.max_field_align,
-		min_field_align   = value.min_field_align,
-		tags              = value.tags,
+		names       = clone_slice(value.names, collection),
+		ranges      = clone_slice(value.ranges, collection),
+		types       = clone_slice(value.types, collection),
+		usings      = clone_slice(value.usings, collection),
+		from_usings = clone_slice(value.from_usings, collection),
+		docs        = clone_non_nil_slice(value.docs, collection),
+		comments    = clone_non_nil_slice(value.comments, collection),
+		extra       = extra,
+		tags        = value.tags,
 	}
 }
 
@@ -427,28 +466,25 @@ collect_bit_field_fields :: proc(
 			append(&names, get_index_unique_string(collection, ident.name))
 
 			cloned := clone_in(field.type, &collection.clone)
-			replace_package_alias(cloned, package_map, collection)
 			append(&types, cloned)
 
 			append(&ranges, common.get_token_range(ident, file.src))
 			append(&docs, clone_in(field.docs, &collection.clone))
 			append(&comments, clone_in(field.comments, &collection.clone))
 			bit_size := clone_in(field.bit_size, &collection.clone)
-			replace_package_alias(bit_size, package_map, collection)
 			append(&bit_sizes, bit_size)
 		}
 	}
 
 	backing_type := clone_in(bit_field_type.backing_type, &collection.clone)
-	replace_package_alias(backing_type, package_map, collection)
 
 	value := SymbolBitFieldValue {
 		backing_type = backing_type,
 		names        = clone_slice(names[:], collection),
 		types        = clone_slice(types[:], collection),
 		ranges       = clone_slice(ranges[:], collection),
-		docs         = clone_slice(docs[:], collection),
-		comments     = clone_slice(comments[:], collection),
+		docs         = clone_non_nil_slice(docs[:], collection),
+		comments     = clone_non_nil_slice(comments[:], collection),
 		bit_sizes    = clone_slice(bit_sizes[:], collection),
 	}
 
@@ -474,12 +510,10 @@ collect_enum_fields :: proc(
 		append(&names, strings.clone(name, collection.clone.allocator))
 		append(&ranges, range)
 		cloned_value := clone_in(value, &collection.clone)
-		replace_package_alias(cloned_value, package_map, collection)
 		append(&values, cloned_value)
 	}
 
 	base_type := clone_in(enum_type.base_type, &collection.clone)
-	replace_package_alias(base_type, package_map, collection)
 
 	temp_docs, temp_comments := get_field_docs_and_comments(file, enum_type.fields, context.temp_allocator)
 
@@ -487,7 +521,7 @@ collect_enum_fields :: proc(
 		names     = clone_slice(names[:], collection),
 		ranges    = clone_slice(ranges[:], collection),
 		uri       = uri,
-		values    = clone_slice(values[:], collection),
+		values    = clone_non_nil_slice(values[:], collection),
 		base_type = base_type,
 		comments  = clone_comment_groups(temp_comments[:], collection),
 		docs      = clone_comment_groups(temp_docs[:], collection),
@@ -508,11 +542,15 @@ collect_union_fields :: proc(
 
 	for variant in union_type.variants {
 		cloned := clone_in(variant, &collection.clone)
-		replace_package_alias(cloned, package_map, collection)
 		append(&types, cloned)
 	}
 
 	temp_docs, temp_comments := get_field_docs_and_comments(file, union_type.variants, context.temp_allocator)
+
+	prev_no_alias := collection.clone.no_alias
+	collection.clone.no_alias = true
+	cloned_where_clauses := clone_in(union_type.where_clauses, &collection.clone)
+	collection.clone.no_alias = prev_no_alias
 
 	value := SymbolUnionValue {
 		types         = clone_slice(types[:], collection),
@@ -521,10 +559,8 @@ collect_union_fields :: proc(
 		docs          = clone_comment_groups(temp_docs[:], collection),
 		kind          = union_type.kind,
 		align         = clone_in(union_type.align, &collection.clone),
-		where_clauses = clone_in(union_type.where_clauses, &collection.clone),
+		where_clauses = cloned_where_clauses,
 	}
-	replace_package_alias(value.align, package_map, collection)
-	replace_package_alias(value.poly, package_map, collection)
 
 	return value
 }
@@ -538,8 +574,6 @@ collect_bitset_field :: proc(
 
 	expr := clone_in(bitset_type.elem, &collection.clone)
 	underlying := clone_in(bitset_type.underlying, &collection.clone)
-	replace_package_alias(expr, package_map, collection)
-	replace_package_alias(underlying, package_map, collection)
 
 	return SymbolBitSetValue{expr = expr, underlying = underlying}
 }
@@ -552,8 +586,6 @@ collect_slice :: proc(
 	spall.trace(#procedure)
 
 	elem := clone_in(array.elem, &collection.clone)
-
-	replace_package_alias(elem, package_map, collection)
 
 	return SymbolSliceValue{expr = elem}
 }
@@ -568,9 +600,6 @@ collect_array :: proc(
 	elem := clone_in(array.elem, &collection.clone)
 	len := clone_in(array.len, &collection.clone)
 
-	replace_package_alias(elem, package_map, collection)
-	replace_package_alias(len, package_map, collection)
-
 	return SymbolFixedArrayValue{expr = elem, len = len}
 }
 
@@ -579,9 +608,6 @@ collect_map :: proc(collection: ^SymbolCollection, m: ast.Map_Type, package_map:
 
 	key := clone_in(m.key, &collection.clone)
 	value := clone_in(m.value, &collection.clone)
-
-	replace_package_alias(key, package_map, collection)
-	replace_package_alias(value, package_map, collection)
 
 	return SymbolMapValue{key = key, value = value}
 }
@@ -595,8 +621,6 @@ collect_dynamic_array :: proc(
 
 	elem := clone_in(array.elem, &collection.clone)
 
-	replace_package_alias(elem, package_map, collection)
-
 	return SymbolDynamicArrayValue{expr = elem}
 }
 
@@ -609,9 +633,6 @@ collect_fixed_cap_dynamic_array :: proc(
 
 	elem := clone_in(array.elem, &collection.clone)
 	cap := clone_in(array.capacity, &collection.clone)
-
-	replace_package_alias(elem, package_map, collection)
-	replace_package_alias(cap, package_map, collection)
 
 	return SymbolDynamicArrayValue{expr = elem, cap = cap}
 }
@@ -627,10 +648,6 @@ collect_matrix :: proc(
 	y := clone_in(mat.column_count, &collection.clone)
 	x := clone_in(mat.row_count, &collection.clone)
 
-	replace_package_alias(elem, package_map, collection)
-	replace_package_alias(x, package_map, collection)
-	replace_package_alias(y, package_map, collection)
-
 	return SymbolMatrixValue{expr = elem, x = x, y = y}
 }
 
@@ -642,8 +659,6 @@ collect_multi_pointer :: proc(
 	spall.trace(#procedure)
 
 	elem := clone_in(array.elem, &collection.clone)
-
-	replace_package_alias(elem, package_map, collection)
 
 	return SymbolMultiPointerValue{expr = elem}
 }
@@ -663,7 +678,6 @@ collect_generic :: proc(
 		if ident, ok := selector.expr.derived.(^ast.Ident); ok {
 			if ident.name == "builtin" && strings.contains(uri, "/core/c/c.odin") {
 				cloned := clone_in(selector.field, &collection.clone)
-				replace_package_alias(cloned, package_map, collection)
 				value := SymbolGenericValue {
 					expr = cloned,
 				}
@@ -673,7 +687,6 @@ collect_generic :: proc(
 	}
 
 	cloned := clone_in(expr, &collection.clone)
-	replace_package_alias(cloned, package_map, collection)
 
 	value := SymbolGenericValue {
 		expr = cloned,
@@ -1059,8 +1072,8 @@ file_content_hash :: proc(text: string) -> u64 {
 	return hash.fnv64a(transmute([]u8)text)
 }
 
-// The value expression of a declaration is rebuilt from the clones that the symbol value already owns,
-// so each type is stored once. Other declarations are cloned as before.
+// The value expression of a declaration is reused from the symbol value where possible, and omitted for
+// type declarations whose full definition already lives in symbol.value.
 collect_value_expr :: proc(
 	collection: ^SymbolCollection,
 	expr: GlobalExpr,
@@ -1077,6 +1090,15 @@ collect_value_expr :: proc(
 		return nil
 	}
 
+	// Plain type definitions already store their full structure in symbol.value, and neither hover nor
+	// overload resolution needs a second AST copy.
+	if expr.type_expr == nil && .Variable not_in expr.flags {
+		#partial switch _ in value {
+		case SymbolStructValue, SymbolEnumValue, SymbolUnionValue, SymbolBitSetValue, SymbolBitFieldValue, SymbolMapValue:
+			return nil
+		}
+	}
+
 	if expr.value_expr == col_expr {
 		if built := value_expr_from_value(collection, col_expr, value); built != nil {
 			return built
@@ -1084,7 +1106,6 @@ collect_value_expr :: proc(
 	}
 
 	cloned := clone_in(expr.value_expr, &collection.clone)
-	replace_package_alias(cloned, package_map, collection)
 	return cloned
 }
 
@@ -1174,11 +1195,11 @@ value_expr_struct :: proc(collection: ^SymbolCollection, source: ^ast.Struct_Typ
 
 	res := new_type(ast.Struct_Type, index_pos(collection, source.pos), index_pos(collection, source.end), alloc)
 	res.fields = field_list
-	res.poly_params = v.poly
-	res.align = v.align
-	res.min_field_align = v.min_field_align
-	res.max_field_align = v.max_field_align
-	res.where_clauses = v.where_clauses
+	res.poly_params = struct_poly(v)
+	res.align = struct_align(v)
+	res.min_field_align = struct_min_field_align(v)
+	res.max_field_align = struct_max_field_align(v)
+	res.where_clauses = struct_where_clauses(v)
 	res.is_packed = .Is_Packed in v.tags
 	res.is_raw_union = .Is_Raw_Union in v.tags
 	res.is_no_copy = .Is_No_Copy in v.tags
@@ -1223,12 +1244,19 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 	collection.file = indexed
 	defer collection.file = nil
 
+	interned_idents := make(map[string]^ast.Ident, 64, context.temp_allocator)
+	interned_directives := make(map[string]^ast.Basic_Directive, 8, context.temp_allocator)
+	interned_implicits := make(map[string]^ast.Implicit, 4, context.temp_allocator)
 	collection.clone = Clone_Context {
-		allocator      = virtual.arena_allocator(&indexed.arena),
-		persistent     = collection.allocator,
-		unique_strings = &collection.unique_strings,
-		file_path      = get_index_unique_string(collection, file.fullpath),
-		drop_literals  = true,
+		allocator           = virtual.arena_allocator(&indexed.arena),
+		persistent          = collection.allocator,
+		unique_strings      = &collection.unique_strings,
+		file_path           = get_index_unique_string(collection, file.fullpath),
+		drop_literals       = true,
+		package_map         = &package_map,
+		interned_idents     = &interned_idents,
+		interned_directives = &interned_directives,
+		interned_implicits  = &interned_implicits,
 	}
 	defer collection.clone = {}
 
@@ -1327,7 +1355,6 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 			token = v^
 			token_type = .Function
 			group := clone_in(col_expr, &collection.clone)
-			replace_package_alias(group, package_map, collection)
 			symbol.value = SymbolProcedureGroupValue{group = group}
 			if _, is_objc := get_attribute_objc_name(expr.attributes, expr.name); is_objc {
 				symbol.flags |= {.ObjC}
@@ -1451,7 +1478,6 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 		symbol.doc = get_comment(expr.docs, collection.clone.allocator)
 		symbol.uri = uri_key
 		symbol.type_expr = clone_in(expr.type_expr, &collection.clone)
-		replace_package_alias(symbol.type_expr, package_map, collection)
 		symbol.value_expr = collect_value_expr(collection, expr, col_expr, symbol.value, package_map)
 		symbol.comment = get_comment(expr.comment, collection.clone.allocator)
 
@@ -1495,6 +1521,7 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 			stored := new(Symbol, collection.clone.allocator)
 			stored^ = symbol
 			pkg.symbols[symbol.name] = stored
+			pkg.search_dirty = true
 			indexed_file_symbol_add(collection, uri_key, symbol.pkg, symbol.name)
 		}
 	}

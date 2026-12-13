@@ -106,7 +106,7 @@ file_info :: proc(path: string) -> ^File_Info {
 	slot := (uintptr(raw_data(path)) >> 4 ~ uintptr(len(path))) % FILE_INFO_RECENT_COUNT
 
 	recent := file_info_recent[slot]
-	if recent != nil && recent.path == path {
+	if recent != nil && ((raw_data(recent.path) == raw_data(path) && len(recent.path) == len(path)) || recent.path == path) {
 		return recent
 	}
 
@@ -143,7 +143,9 @@ file_package :: proc(path: string) -> string {
 
 uri_to_path :: proc(uri: string, allocator: mem.Allocator) -> string {
 	path := strings.trim_prefix(uri, "file://")
-	path = decode_percent(path, context.temp_allocator) or_else path
+	if strings.index_byte(path, '%') >= 0 {
+		path = decode_percent(path, context.temp_allocator) or_else path
+	}
 	when ODIN_OS == .Windows {
 		// file:///C:/foo -> /C:/foo after trim, strip leading /
 		path = strings.trim_prefix(path, "/")

@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:log"
 import "core:mem"
+import "core:mem/virtual"
 import "core:os"
 import "core:thread"
 
@@ -119,7 +120,10 @@ main :: proc() {
 	context.logger = log.create_file_logger(fh, log.Level.Info)
 	*/
 
-	init_global_temporary_allocator(mem.Megabyte * 8)
+	temp_arena: virtual.Arena
+	_ = virtual.arena_init_growing(&temp_arena, 512 * mem.Kilobyte)
+	defer virtual.arena_destroy(&temp_arena)
+	context.temp_allocator = virtual.arena_allocator(&temp_arena)
 
 	run(&reader, &writer)
 }

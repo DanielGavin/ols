@@ -186,6 +186,85 @@ write_map :: proc(buffer: ^[dynamic]u8, data: rawptr, info: ^runtime.Type_Info_M
 	return .None
 }
 
+TWO_DIGIT_PAIRS :: "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+write_u32_array :: proc(buffer: ^[dynamic]u8, values: [^]u32, count: int) {
+	// Max 10 digits + ", " per u32, plus '[' and ']'.
+	needed := len(buffer) + count * 12 + 2
+	if cap(buffer) < needed {
+		reserve(buffer, needed)
+	}
+
+	raw := (^mem.Raw_Dynamic_Array)(buffer)
+	out := cast([^]u8)raw.data
+	cursor := raw.len
+	out[cursor] = '['
+	cursor += 1
+
+	two_digit_pairs: string = TWO_DIGIT_PAIRS
+	pairs := raw_data(two_digit_pairs)
+	for i in 0 ..< count {
+		if i > 0 {
+			out[cursor] = ','
+			out[cursor + 1] = ' '
+			cursor += 2
+		}
+
+		value := values[i]
+		if value < 10 {
+			out[cursor] = '0' + u8(value)
+			cursor += 1
+		} else if value < 100 {
+			pair := value * 2
+			out[cursor] = pairs[pair]
+			out[cursor + 1] = pairs[pair + 1]
+			cursor += 2
+		} else if value < 10000 {
+			high := value / 100
+			low := (value % 100) * 2
+			if high < 10 {
+				out[cursor] = '0' + u8(high)
+				cursor += 1
+			} else {
+				high_pair := high * 2
+				out[cursor] = pairs[high_pair]
+				out[cursor + 1] = pairs[high_pair + 1]
+				cursor += 2
+			}
+			out[cursor] = pairs[low]
+			out[cursor + 1] = pairs[low + 1]
+			cursor += 2
+		} else {
+			digits: [10]u8
+			start := len(digits)
+			remaining := value
+			for remaining >= 100 {
+				pair := (remaining % 100) * 2
+				remaining /= 100
+				start -= 2
+				digits[start] = pairs[pair]
+				digits[start + 1] = pairs[pair + 1]
+			}
+			if remaining < 10 {
+				start -= 1
+				digits[start] = '0' + u8(remaining)
+			} else {
+				pair := remaining * 2
+				start -= 2
+				digits[start] = pairs[pair]
+				digits[start + 1] = pairs[pair + 1]
+			}
+			digit_len := len(digits) - start
+			mem.copy(out[cursor:], &digits[start], digit_len)
+			cursor += digit_len
+		}
+	}
+
+	out[cursor] = ']'
+	cursor += 1
+	raw.len = cursor
+}
+
 write_array :: proc(
 	buffer: ^[dynamic]u8,
 	data: rawptr,
@@ -193,24 +272,30 @@ write_array :: proc(
 	elem: ^runtime.Type_Info,
 	elem_size: int,
 ) -> Marshal_Data_Error {
-	append_byte(buffer, '[')
-
 	elem_info := runtime.type_info_base(elem)
 	if integer_info, is_integer := elem_info.variant.(^runtime.Type_Info_Integer); is_integer {
+		if elem_info.size == 4 && !integer_info.signed && !integer_needs_byte_swap(integer_info) {
+			write_u32_array(buffer, cast([^]u32)data, count)
+			return .None
+		}
+		append_byte(buffer, '[')
 		for i in 0 ..< count {
 			if i > 0 {
 				append_text(buffer, ", ")
 			}
 			write_integer(buffer, rawptr(uintptr(data) + uintptr(i * elem_size)), integer_info, elem_info.size)
 		}
-	} else {
-		for i in 0 ..< count {
-			if i > 0 {
-				append_text(buffer, ", ")
-			}
-			if err := marshal_value(buffer, rawptr(uintptr(data) + uintptr(i * elem_size)), elem.id); err != .None {
-				return err
-			}
+		append_byte(buffer, ']')
+		return .None
+	}
+
+	append_byte(buffer, '[')
+	for i in 0 ..< count {
+		if i > 0 {
+			append_text(buffer, ", ")
+		}
+		if err := marshal_value(buffer, rawptr(uintptr(data) + uintptr(i * elem_size)), elem.id); err != .None {
+			return err
 		}
 	}
 
@@ -280,12 +365,42 @@ append_signed :: proc(buffer: ^[dynamic]u8, value: i64) {
 	}
 }
 
-// Writes a JSON string. Printable text is copied in runs, only the bytes that need an escape are written one by one.
+// Writes a JSON string. Printable ASCII strings take a single bulk copy with no per-character appends.
 write_quoted_string :: proc(buffer: ^[dynamic]u8, text: string) {
-	append_byte(buffer, '"')
+	needed := len(buffer) + len(text) + 2
+	if cap(buffer) < needed {
+		reserve(buffer, needed)
+	}
 
-	run_start := 0
-	i := 0
+	fast_end := 0
+	for fast_end < len(text) {
+		c := text[fast_end]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
+			break
+		}
+		fast_end += 1
+	}
+
+	if fast_end == len(text) {
+		raw := (^mem.Raw_Dynamic_Array)(buffer)
+		out := cast([^]u8)raw.data
+		cursor := raw.len
+		out[cursor] = '"'
+		cursor += 1
+		if len(text) > 0 {
+			mem.copy(out[cursor:], raw_data(text), len(text))
+			cursor += len(text)
+		}
+		out[cursor] = '"'
+		raw.len = cursor + 1
+		return
+	}
+
+	append_byte(buffer, '"')
+	append_text(buffer, text[:fast_end])
+
+	run_start := fast_end
+	i := fast_end
 	for i < len(text) {
 		c := text[i]
 

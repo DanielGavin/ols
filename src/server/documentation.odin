@@ -279,7 +279,7 @@ write_short_signature :: proc(sb: ^strings.Builder, ast_context: ^AstContext, sy
 	case SymbolStructValue:
 		strings.write_string(sb, pointer_prefix)
 		strings.write_string(sb, "struct")
-		write_poly_list(sb, v.poly, v.poly_names)
+		write_poly_list(sb, struct_poly(v), struct_poly_names(v))
 		if len(v.types) > 0 {
 			strings.write_string(sb, " {..}")
 		} else {
@@ -556,24 +556,24 @@ write_struct_hover :: proc(sb: ^strings.Builder, ast_context: ^AstContext, v: Sy
 	}
 
 	strings.write_string(sb, "struct")
-	write_poly_list(sb, v.poly, v.poly_names)
+	write_poly_list(sb, struct_poly(v), struct_poly_names(v))
 
 	wrote_tag := false
-	if v.max_field_align != nil {
+	if max_align := struct_max_field_align(v); max_align != nil {
 		strings.write_string(sb, " #max_field_align")
-		build_string_node(v.max_field_align, sb, false)
+		build_string_node(max_align, sb, false)
 		wrote_tag = true
 	}
 
-	if v.min_field_align != nil {
+	if min_align := struct_min_field_align(v); min_align != nil {
 		strings.write_string(sb, " #min_field_align")
-		build_string_node(v.min_field_align, sb, false)
+		build_string_node(min_align, sb, false)
 		wrote_tag = true
 	}
 
-	if v.align != nil {
+	if align := struct_align(v); align != nil {
 		strings.write_string(sb, " #align")
-		build_string_node(v.align, sb, false)
+		build_string_node(align, sb, false)
 		wrote_tag = true
 	}
 
@@ -597,8 +597,8 @@ write_struct_hover :: proc(sb: ^strings.Builder, ast_context: ^AstContext, v: Sy
 		}
 	}
 
-	if len(v.where_clauses) > 0 {
-		write_where_clauses(sb, v.where_clauses)
+	if where_clauses := struct_where_clauses(v); len(where_clauses) > 0 {
+		write_where_clauses(sb, where_clauses)
 		wrote_tag = true
 	}
 
@@ -622,9 +622,12 @@ write_struct_hover :: proc(sb: ^strings.Builder, ast_context: ^AstContext, v: Sy
 		}
 	}
 
+	backing_types := struct_backing_types(v)
+	bit_sizes := struct_bit_sizes(v)
+
 	longest_type_len := 0
 	type_names: [dynamic]string
-	if len(v.bit_sizes) > 0 {
+	if len(bit_sizes) > 0 {
 		type_names = make([dynamic]string, 0, len(v.types), ast_context.allocator)
 		for t in v.types {
 			type_name := node_to_string(t)
@@ -645,7 +648,7 @@ write_struct_hover :: proc(sb: ^strings.Builder, ast_context: ^AstContext, v: Sy
 				write_indent(sb, depth + 1)
 				fmt.sbprintf(sb, "// from `using %s: ", v.names[index])
 				build_string_node(v.types[index], sb, false)
-				if backing_type, ok := v.backing_types[index]; ok {
+				if backing_type, ok := backing_types[index]; ok {
 					strings.write_string(sb, " (bit_field ")
 					build_string_node(backing_type, sb, false)
 					strings.write_string(sb, ")")
@@ -664,7 +667,7 @@ write_struct_hover :: proc(sb: ^strings.Builder, ast_context: ^AstContext, v: Sy
 		}
 		fmt.sbprintf(sb, "%s:%*s", v.names[i], longestNameLen - name_len + 1, "")
 		write_node(sb, ast_context, v.types[i], v.names[i], depth + 1)
-		if bit_size, ok := v.bit_sizes[i]; ok {
+		if bit_size, ok := bit_sizes[i]; ok {
 			fmt.sbprintf(sb, "%*s| ", longest_type_len - len(type_names[i]) + 1, "")
 			build_string_node(bit_size, sb, false)
 		}
@@ -998,7 +1001,7 @@ write_symbol_type_information :: proc(sb: ^strings.Builder, ast_context: ^AstCon
 	case SymbolUnionValue:
 		write_poly_list(sb, v.poly, v.poly_names)
 	case SymbolStructValue:
-		write_poly_list(sb, v.poly, v.poly_names)
+		write_poly_list(sb, struct_poly(v), struct_poly_names(v))
 	}
 	return true
 }

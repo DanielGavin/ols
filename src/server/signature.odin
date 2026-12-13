@@ -44,8 +44,8 @@ split_all_field_arguments :: proc(symbol: ^Symbol, allocator := context.temp_all
 	case SymbolProcedureValue:
 		value.orig_arg_types = separate_fields(value.orig_arg_types, allocator)
 	case SymbolStructValue:
-		if value.poly != nil {
-			value.poly.list = separate_fields(value.poly.list, allocator)
+		if poly := struct_poly(value); poly != nil {
+			poly.list = separate_fields(poly.list, allocator)
 		}
 	case SymbolUnionValue:
 		if value.poly != nil {
@@ -205,8 +205,8 @@ add_proc_signature :: proc(
 
 	if value, ok := call.value.(SymbolProcedureValue); ok {
 		add_signature_info(call, value.orig_arg_types, &active_parameter, signature_information, allocator)
-	} else if value, ok := call.value.(SymbolStructValue); ok && value.poly != nil && value.poly.list != nil {
-		add_signature_info(call, value.poly.list, &active_parameter, signature_information, allocator)
+	} else if value, ok := call.value.(SymbolStructValue); ok && struct_poly(value) != nil && struct_poly(value).list != nil {
+		add_signature_info(call, struct_poly(value).list, &active_parameter, signature_information, allocator)
 	} else if value, ok := call.value.(SymbolUnionValue); ok && value.poly != nil && value.poly.list != nil {
 		add_signature_info(call, value.poly.list, &active_parameter, signature_information, allocator)
 	} else if value, ok := call.value.(SymbolAggregateValue); ok {
@@ -248,7 +248,7 @@ add_signature_info :: proc(
 		write_procedure_symbol_signature(&sb, value, detailed_signature = false)
 	case SymbolStructValue:
 		strings.write_string(&sb, "struct")
-		write_poly_list(&sb, value.poly, {})
+		write_poly_list(&sb, struct_poly(value), {})
 	case SymbolUnionValue:
 		strings.write_string(&sb, "union")
 		write_poly_list(&sb, value.poly, {})

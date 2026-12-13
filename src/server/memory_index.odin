@@ -1,5 +1,6 @@
 package server
 
+import "core:mem"
 import "core:slice"
 import "core:strings"
 
@@ -43,13 +44,12 @@ FuzzyFieldKind :: enum {
 	Generic,
 }
 
-// Refers to the symbol by map and key, so only the winners are copied out.
+// Refers to the symbol by pointer, so only the winners are copied out.
 FuzzyCandidate :: struct {
 	score:       f32,
 	name:        string,
 	pkg:         string,
-	symbols:     map[string]^Symbol,
-	symbol_key:  string,
+	symbol:      ^Symbol,
 	field_kind:  FuzzyFieldKind,
 	field_index: int,
 }
@@ -91,7 +91,7 @@ fuzzy_candidates_add :: proc(candidates: ^[dynamic]FuzzyCandidate, candidate: Fu
 }
 
 fuzzy_result_from_candidate :: proc(candidate: FuzzyCandidate) -> FuzzyResult {
-	symbol := candidate.symbols[candidate.symbol_key]^
+	symbol := candidate.symbol^
 	switch candidate.field_kind {
 	case .None:
 	case .Struct:
@@ -111,6 +111,33 @@ fuzzy_result_from_candidate :: proc(candidate: FuzzyCandidate) -> FuzzyResult {
 	return FuzzyResult{symbol = symbol, score = candidate.score}
 }
 
+symbol_package_ensure_search :: proc(pkg: ^SymbolPackage, allocator: mem.Allocator) {
+	if !pkg.search_dirty {
+		return
+	}
+	pkg.search_dirty = false
+
+	count := len(pkg.symbols)
+	if pkg.search_names.allocator.procedure == nil {
+		pkg.search_names = make([dynamic]string, 0, count, allocator)
+		pkg.search_masks = make([dynamic]u64, 0, count, allocator)
+		pkg.search_symbols = make([dynamic]^Symbol, 0, count, allocator)
+	} else {
+		clear(&pkg.search_names)
+		clear(&pkg.search_masks)
+		clear(&pkg.search_symbols)
+		reserve(&pkg.search_names, count)
+		reserve(&pkg.search_masks, count)
+		reserve(&pkg.search_symbols, count)
+	}
+
+	for _, symbol in pkg.symbols {
+		append(&pkg.search_names, symbol.name)
+		append(&pkg.search_masks, common.fuzzy_ascii_word_mask(symbol.name))
+		append(&pkg.search_symbols, symbol)
+	}
+}
+
 memory_index_fuzzy_search :: proc(
 	index: ^MemoryIndex,
 	name: string,
@@ -125,8 +152,11 @@ memory_index_fuzzy_search :: proc(
 ) {
 	fields := strings.fields(name, context.temp_allocator)
 	matchers := make([dynamic]^common.FuzzyMatcher, 0, len(fields), context.temp_allocator)
+	combined_mask: u64
 	for field in fields {
-		append(&matchers, common.make_fuzzy_matcher(field))
+		matcher := common.make_fuzzy_matcher(field)
+		append(&matchers, matcher)
+		combined_mask |= matcher.pattern_mask
 	}
 	current_file_info := common.file_info(current_file)
 	current_pkg := current_file_info.pkg
@@ -143,11 +173,41 @@ memory_index_fuzzy_search :: proc(
 	field_name_builder := strings.builder_make(context.temp_allocator)
 
 	for pkg_name in pkgs {
-		pkg, found := index.collection.packages[pkg_name]
-		if !found {
+		pkg := &index.collection.packages[pkg_name]
+		if pkg == nil {
 			continue
 		}
-		for symbol_key, symbol in pkg.symbols {
+		symbol_package_ensure_search(pkg, index.collection.allocator)
+
+		masks := pkg.search_masks[:]
+		names := pkg.search_names[:]
+		symbols := pkg.search_symbols[:]
+
+		if !resolve_fields {
+			for mask, i in masks {
+				if combined_mask & ~mask != 0 {
+					continue
+				}
+				sym_name := names[i]
+				score, ok := score_name(matchers[:], sym_name)
+				if !ok {
+					continue
+				}
+				symbol := symbols[i]
+				if .PrivateFile in symbol.flags || .PrivatePackage in symbol.flags {
+					if should_skip_private_symbol(symbol^, current_pkg, current_file_uri) {
+						continue
+					}
+				}
+				if exclude_current_file && symbol.uri == current_file_uri {
+					continue
+				}
+				fuzzy_candidates_add(&candidates, FuzzyCandidate{score = score, name = sym_name, pkg = symbol.pkg, symbol = symbol}, bound)
+			}
+			continue
+		}
+
+		for symbol, i in symbols {
 			if .PrivateFile in symbol.flags || .PrivatePackage in symbol.flags {
 				if should_skip_private_symbol(symbol^, current_pkg, current_file_uri) {
 					continue
@@ -157,35 +217,35 @@ memory_index_fuzzy_search :: proc(
 				continue
 			}
 
-			if resolve_fields {
-				// TODO: this only does the top level fields, we may want to travers all the way down in the future
-				#partial switch v in symbol.value {
-				case SymbolStructValue:
-					for field_name, i in v.names {
-						full_name := fuzzy_field_name(&field_name_builder, symbol.name, field_name)
-						if score, ok := score_name(matchers[:], full_name); ok {
-							fuzzy_candidates_add(&candidates, FuzzyCandidate{score = score, name = full_name, pkg = symbol.pkg, symbols = pkg.symbols, symbol_key = symbol_key, field_kind = .Struct, field_index = i}, bound)
-						}
+			// TODO: this only does the top level fields, we may want to travers all the way down in the future
+			#partial switch v in symbol.value {
+			case SymbolStructValue:
+				for field_name, j in v.names {
+					full_name := fuzzy_field_name(&field_name_builder, symbol.name, field_name)
+					if score, ok := score_name(matchers[:], full_name); ok {
+						fuzzy_candidates_add(&candidates, FuzzyCandidate{score = score, name = full_name, pkg = symbol.pkg, symbol = symbol, field_kind = .Struct, field_index = j}, bound)
 					}
-				case SymbolBitFieldValue:
-					for field_name, i in v.names {
-						full_name := fuzzy_field_name(&field_name_builder, symbol.name, field_name)
-						if score, ok := score_name(matchers[:], full_name); ok {
-							fuzzy_candidates_add(&candidates, FuzzyCandidate{score = score, name = full_name, pkg = symbol.pkg, symbols = pkg.symbols, symbol_key = symbol_key, field_kind = .Bit_Field, field_index = i}, bound)
-						}
+				}
+			case SymbolBitFieldValue:
+				for field_name, j in v.names {
+					full_name := fuzzy_field_name(&field_name_builder, symbol.name, field_name)
+					if score, ok := score_name(matchers[:], full_name); ok {
+						fuzzy_candidates_add(&candidates, FuzzyCandidate{score = score, name = full_name, pkg = symbol.pkg, symbol = symbol, field_kind = .Bit_Field, field_index = j}, bound)
 					}
-				case SymbolGenericValue:
-					for field_name, i in v.field_names {
-						full_name := fuzzy_field_name(&field_name_builder, symbol.name, field_name)
-						if score, ok := score_name(matchers[:], full_name); ok {
-							fuzzy_candidates_add(&candidates, FuzzyCandidate{score = score, name = full_name, pkg = symbol.pkg, symbols = pkg.symbols, symbol_key = symbol_key, field_kind = .Generic, field_index = i}, bound)
-						}
+				}
+			case SymbolGenericValue:
+				for field_name, j in v.field_names {
+					full_name := fuzzy_field_name(&field_name_builder, symbol.name, field_name)
+					if score, ok := score_name(matchers[:], full_name); ok {
+						fuzzy_candidates_add(&candidates, FuzzyCandidate{score = score, name = full_name, pkg = symbol.pkg, symbol = symbol, field_kind = .Generic, field_index = j}, bound)
 					}
 				}
 			}
 
-			if score, ok := score_name(matchers[:], symbol.name); ok {
-				fuzzy_candidates_add(&candidates, FuzzyCandidate{score = score, name = symbol.name, pkg = symbol.pkg, symbols = pkg.symbols, symbol_key = symbol_key}, bound)
+			if combined_mask & ~masks[i] == 0 {
+				if score, ok := score_name(matchers[:], names[i]); ok {
+					fuzzy_candidates_add(&candidates, FuzzyCandidate{score = score, name = names[i], pkg = symbol.pkg, symbol = symbol}, bound)
+				}
 			}
 		}
 	}

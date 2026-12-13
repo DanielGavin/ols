@@ -52,6 +52,7 @@ Document :: struct {
 	session:            u64, // used to identify stale documents after re-opening.
 	symbols:            Maybe(SymbolAndNodeMap), // Cache resolved symbols for open documents, cleared on change
 	analysis:           DocumentAnalysis, // Per-declaration semantic tokens and inlay hints, reused across edits
+	parse_generation:   u64, // Bumped on every parse so unchanged analysis refreshes skip rebuilding env keys
 }
 
 
@@ -461,6 +462,7 @@ parse_document :: proc(document: ^Document, config: ^common.Config) -> ([]Parser
 	current_errors = make([dynamic]ParserError, context.temp_allocator)
 
 	invalidate_document_symbol_cache(document)
+	document.parse_generation += 1
 	virtual.arena_free_all(document.allocator)
 
 	context.allocator = virtual.arena_allocator(document.allocator)

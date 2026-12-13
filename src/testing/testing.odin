@@ -71,6 +71,7 @@ setup :: proc(src: ^Source) {
 	src.document.used_text = len(source)
 
 	// Make the test packages reachable through the collections
+	server.build_cache_ensure()
 	if len(src.collections) > 0 {
 		server.build_cache.pkg_aliases = make(map[string][dynamic]string, 0, context.temp_allocator)
 	}
