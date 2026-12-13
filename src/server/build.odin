@@ -44,6 +44,7 @@ os_enum_to_string: [runtime.Odin_OS_Type]string = {
 	.OpenBSD      = "openbsd",
 	.NetBSD       = "netbsd",
 	.Orca         = "orca",
+	.UEFI         = "uefi",
 	.Unknown      = "unknown",
 }
 
@@ -75,6 +76,8 @@ os_string_to_enum: map[string]runtime.Odin_OS_Type = {
 	"NetBSD"       = .NetBSD,
 	"Orca"         = .Orca,
 	"orca"         = .Orca,
+	"UEFI"         = .UEFI,
+	"uefi"         = .UEFI,
 	"Unknown"      = .Unknown,
 	"unknown"      = .Unknown,
 }
