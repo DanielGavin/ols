@@ -40,9 +40,19 @@ test_config: common.Config
 
 // The builtin package of the repository.
 // The tests use the same package that ships with the language server.
+//
+// `odin test` places the test executable in the current working directory.
+// The test scripts run the tests from the `tests` directory on Unix, but from
+// the root of the repository on Windows.
 builtin_path :: proc() -> string {
-	exe_dir := common.get_executable_path(context.allocator)
-	repo_root := filepath.dir(exe_dir)
+	exe_dir := common.get_executable_path(context.temp_allocator)
+
+	repo_root: string
+	when ODIN_OS == .Windows {
+		repo_root = exe_dir
+	} else {
+		repo_root = filepath.dir(exe_dir)
+	}
 
 	builtin_path, err := filepath.join({repo_root, "builtin"}, context.allocator)
 	if err != nil {
