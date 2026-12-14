@@ -53,7 +53,7 @@ export class RunnableCodeLensProvider implements CodeLensProvider {
 		const text = doc.getText();
 		const reTest = /\@\(?test\)?/g;
 		const reFnTest = /\s*\w+\s*::\s*proc\s*\s*\(/g;
-		const rePackageName = /package\s+\w+/g;
+		const rePackageName = /package\s+\w+/;
 
 		var testMatch: RegExpExecArray | null = null;
 
