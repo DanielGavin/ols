@@ -209,7 +209,7 @@ source_organize_imports :: proc(
 	insert_col := 0
 
 	if config.enable_add_import_to_bottom {
-		most_bottom_line, _ := find_most_bottom_line_number(ast_context) 
+		most_bottom_line := find_most_bottom_line_number(ast_context)
 		most_bottom_line -= 1 //go to zero based indexing
 		insert_line = max(most_bottom_line, pkg_line)
 	}
@@ -297,7 +297,7 @@ add_missing_imports :: proc(
 		}
 		for collection, pkgs in build_cache.pkg_aliases {
 			for pkg in pkgs {
-				fullpath := path.join({config.collections[collection], pkg})
+				fullpath := path.join({config.collections[collection], pkg}, context.temp_allocator)
 				found := false
 
 				for doc_pkg in ast_context.imports {
@@ -313,24 +313,9 @@ add_missing_imports :: proc(
 				if pkg == name.name {
 					import_edit: TextEdit
 					if config.enable_add_import_to_bottom {
-						most_bottom_line, is_import := find_most_bottom_line_number(ast_context)
-
-						import_edit = TextEdit {
-							range = {
-								start = {line = most_bottom_line, character = 0},
-								end = {line = most_bottom_line, character = 0},
-							},
-							newText = is_import ? fmt.tprintf("import \"%v:%v\"\n", collection, pkg) : fmt.tprintf("\nimport \"%v:%v\"", collection, pkg),
-						}
+						import_edit = get_import_to_bottom_edit(ast_context, collection, pkg)
 					} else {
-						pkg_decl := ast_context.file.pkg_decl
-						import_edit = TextEdit {
-							range = {
-								start = {line = pkg_decl.end.line + 1, character = 0},
-								end = {line = pkg_decl.end.line + 1, character = 0},
-							},
-							newText = fmt.tprintf("import \"%v:%v\"\n", collection, pkg),
-						}
+						import_edit = get_import_edit(ast_context, collection, pkg)
 					}
 
 					textEdits := make([dynamic]TextEdit, context.temp_allocator)
