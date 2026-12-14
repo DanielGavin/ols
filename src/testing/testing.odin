@@ -5,6 +5,7 @@ import "core:log"
 import "core:mem/virtual"
 import "core:odin/ast"
 import "core:odin/parser"
+import "core:os"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
@@ -37,16 +38,22 @@ Source :: struct {
 @(thread_local)
 test_config: common.Config
 
-// The builtin package of the repository. The tests use the same package that ships
-// with the language server.
+// The builtin package of the repository.
+// The tests use the same package that ships with the language server.
 builtin_path :: proc() -> string {
 	exe_dir := common.get_executable_path(context.allocator)
 	repo_root := filepath.dir(exe_dir)
-	path, path_err := filepath.join({repo_root, "builtin"}, context.allocator)
-	if path_err != nil {
-		return repo_root
+
+	builtin_path, err := filepath.join({repo_root, "builtin"}, context.allocator)
+	if err != nil {
+		log.panicf("Failed to build the path of the builtin package: %v", err)
 	}
-	return path
+
+	if !os.exists(builtin_path) {
+		log.panicf("Failed to find the builtin folder at %v", builtin_path)
+	}
+
+	return builtin_path
 }
 
 @(private)
