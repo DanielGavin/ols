@@ -5,6 +5,7 @@ import "core:log"
 import "core:mem/virtual"
 import "core:odin/ast"
 import "core:odin/parser"
+import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -35,6 +36,18 @@ Source :: struct {
 
 @(thread_local)
 test_config: common.Config
+
+// The builtin package of the repository. The tests use the same package that ships
+// with the language server.
+builtin_path :: proc() -> string {
+	exe_dir := common.get_executable_path(context.allocator)
+	repo_root := filepath.dir(exe_dir)
+	path, path_err := filepath.join({repo_root, "builtin"}, context.allocator)
+	if path_err != nil {
+		return repo_root
+	}
+	return path
+}
 
 @(private)
 setup :: proc(src: ^Source) {
@@ -87,9 +100,9 @@ setup :: proc(src: ^Source) {
 		server.build_cache.pkg_aliases[collection] = aliases
 	}
 
-	builtin_path := server.get_builtin_path()
-	server.setup_index(builtin_path)
-	defer delete(builtin_path)
+	builtin_dir := builtin_path()
+	server.setup_index(builtin_dir)
+	defer delete(builtin_dir)
 
 	// Set the collection's config to the test's config to enable feature flags like enable_fake_method
 	test_config = src.config

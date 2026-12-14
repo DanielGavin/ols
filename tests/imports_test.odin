@@ -8,6 +8,7 @@ import "core:testing"
 
 import "src:common"
 import "src:server"
+import test "src:testing"
 
 @(private = "file")
 setup_diagnostics :: proc() {
@@ -62,10 +63,10 @@ unused_imports_on_change_preserves_previous_behavior :: proc(t: ^testing.T) {
 	server.document_storage.documents = make(map[string]server.Document)
 	defer server.document_storage_shutdown()
 
-	builtin_path := server.get_builtin_path()
-	defer delete(builtin_path)
+	builtin_dir := test.builtin_path()
+	defer delete(builtin_dir)
 
-	server.setup_index(builtin_path)
+	server.setup_index(builtin_dir)
 	defer server.free_index()
 
 	fullpath, path_error := filepath.abs(".", context.temp_allocator)
