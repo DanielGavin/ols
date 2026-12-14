@@ -2237,6 +2237,12 @@ visit_proc_tags :: proc(p: ^Printer, proc_tags: ast.Proc_Tags) -> ^Document {
 	if .Optional_Allocator_Error in proc_tags {
 		document = cons_with_opl(document, text("#optional_allocator_error"))
 	}
+	if .Type_Assert in proc_tags {
+		document = cons_with_opl(document, text("#type_assert"))
+	}
+	if .No_Type_Assert in proc_tags {
+		document = cons_with_opl(document, text("#no_type_assert"))
+	}
 
 	return group(cons_with_nopl(if_break("\\"), document))
 }
