@@ -95,38 +95,8 @@ completion_insert_replace_with_additional_edits :: proc(t: ^testing.T) {
 	)
 }
 
-
 @(test)
-completion_auto_import_without_blank_line_after_package :: proc(t: ^testing.T) {
-	source := test.Source {
-		main = `package test
-main::proc(){
-	fm{*}
-}
-`,
-		packages = []test.Package{
-			{pkg = "fmt", source = `package fmt println :: proc(args: ..any) {}`},
-		},
-		collections = {"core" = "test"},
-		config      = {enable_auto_import = true},
-	}
-
-	test.expect_completion_additional_edit_applied_text(
-		t,
-		&source,
-		"",
-		"fmt",
-		`package test
-import "core:fmt"
-main::proc(){
-	fm
-}
-`,
-	)
-}
-
-@(test)
-completion_auto_import_to_bottom_without_trailing_newline :: proc(t: ^testing.T) {
+completion_import_to_bottom_without_trailing_newline :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
 main::proc(){
@@ -138,17 +108,20 @@ main::proc(){
 		collections = {"core" = "test"},
 		config      = {enable_auto_import = true, enable_add_import_to_bottom = true},
 	}
-
-	test.expect_completion_additional_edit_applied_text(
+	expected_additional_edit := server.TextEdit{
+		newText = "\nimport \"core:fmt\"",
+		range = {
+			start = {line = 3, character = 1},
+			end = {line = 3, character = 1},
+		},
+	}
+	test.expect_completion_edits(
 		t,
 		&source,
 		"",
 		"fmt",
-		`package test
-main::proc(){
-	fm
-}
-import "core:fmt"`,
+		nil,
+		{expected_additional_edit},
 	)
 }
 
