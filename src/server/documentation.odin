@@ -524,6 +524,10 @@ write_procedure_symbol_signature :: proc(sb: ^strings.Builder, value: SymbolProc
 				s = "#bounds_check"
 			case .No_Bounds_Check:
 				s = "#no_bounds_check"
+			case .Type_Assert:
+			        s = "#type_assert"
+			case .No_Type_Assert:
+			        s = "#no_type_assert"
 			}
 
 			fmt.sbprintf(sb, " %s", s)
