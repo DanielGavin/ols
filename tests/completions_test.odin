@@ -126,7 +126,7 @@ main::proc(){
 }
 
 @(test)
-completion_selector_comp_ignores_following_code :: proc(t: ^testing.T) {
+ast_completion_magic_snippet_ignores_below_code :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
 		main :: proc() {
@@ -154,7 +154,7 @@ completion_selector_comp_ignores_following_code :: proc(t: ^testing.T) {
 }
 
 @(test)
-completion_magic_snippet_replaces_typed_text :: proc(t: ^testing.T) {
+ast_completion_magic_snippet_replaces_typed_text :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
 		main :: proc() {
@@ -181,7 +181,7 @@ completion_magic_snippet_replaces_typed_text :: proc(t: ^testing.T) {
 }
 
 @(test)
-completion_fake_method_replaces_typed_text :: proc(t: ^testing.T) {
+ast_completion_fake_method_replaces_typed_text :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
 		main :: proc() {
