@@ -91,7 +91,37 @@ completion_insert_replace_with_additional_edits :: proc(t: ^testing.T) {
 		"",
 		"ff",
 		nil,
-		{{newText = "import \"core:fmt\" \n", range = {start = {line = 2}, end = {line = 2}}}},
+		{{newText = "import \"core:fmt\"\n", range = {start = {line = 1}, end = {line = 1}}}},
+	)
+}
+
+@(test)
+completion_import_to_bottom_without_trailing_newline :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+main::proc(){
+	fm{*}
+}`,
+		packages = []test.Package{
+			{pkg = "fmt", source = `package fmt println :: proc(args: ..any) {}`},
+		},
+		collections = {"core" = "test"},
+		config      = {enable_auto_import = true, enable_add_import_to_bottom = true},
+	}
+	expected_additional_edit := server.TextEdit{
+		newText = "\nimport \"core:fmt\"",
+		range = {
+			start = {line = 3, character = 1},
+			end = {line = 3, character = 1},
+		},
+	}
+	test.expect_completion_edits(
+		t,
+		&source,
+		"",
+		"fmt",
+		nil,
+		{expected_additional_edit},
 	)
 }
 
