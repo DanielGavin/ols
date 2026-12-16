@@ -2416,6 +2416,65 @@ get_range_from_selection_start_to_dot :: proc(position_context: ^DocumentPositio
 	return {}, false
 }
 
+Completion_Ranges :: struct {
+	remove:  common.Range, //the selector and the operator that follows it
+	replace: common.Range, //the text that was typed after the operator
+}
+
+get_selector_completion_ranges :: proc(position_context: ^DocumentPositionContext) -> (ranges: Completion_Ranges, ok: bool) {
+	if position_context.selector == nil {
+		return {}, false
+	}
+
+	src := transmute([]u8)position_context.file.src
+	cursor := position_context.position
+
+	if cursor < 0 || cursor > len(src) {
+		return {}, false
+	}
+
+	selector_end := position_context.selector.end.offset
+
+	// The cursor has to be behind the selector, otherwise the completion is
+	// not for the selector.
+	if cursor <= selector_end {
+		return {}, false
+	}
+
+	//The text that was typed after the operator. It never reaches behind the
+	//selector, in that case the completion is not for the selector.
+	word_start, word_end := cursor, cursor
+
+	for word_start > selector_end {
+		r, width := utf8.decode_last_rune(src[:word_start])
+		if width == 0 || (!tokenizer.is_letter(r) && !tokenizer.is_digit(r)) do break
+		word_start -= width
+	}
+
+	for word_end < len(src) {
+		r, width := utf8.decode_rune(src[word_end:])
+		if width == 0 || (!tokenizer.is_letter(r) && !tokenizer.is_digit(r)) do break
+		word_end += width
+	}
+
+	cursor_position := common.get_relative_token_position(cursor, src, 0)
+
+	start_character := cursor_position.character -
+		common.get_character_offset_u8_to_u16(cursor - word_start, src[word_start:cursor])
+	end_character := cursor_position.character +
+		common.get_character_offset_u8_to_u16(word_end - cursor, src[cursor:word_end])
+
+	selector_range := common.get_token_range(position_context.selector, position_context.file.src)
+
+	return Completion_Ranges {
+		remove  = {start = selector_range.start, end = {line = cursor_position.line, character = start_character}},
+		replace = {
+			start = {line = cursor_position.line, character = start_character},
+			end   = {line = cursor_position.line, character = end_character},
+		},
+	}, true
+}
+
 /*
 	Returns the one based indexed line of the bottom most declaration, comment or import in the file.
 */
@@ -2583,7 +2642,7 @@ append_magic_map_completion :: proc(
 	symbol: Symbol,
 	results: ^[dynamic]CompletionResult,
 ) {
-	range, ok := get_range_from_selection_start_to_dot(position_context)
+	ranges, ok := get_selector_completion_ranges(position_context)
 
 	if !ok {
 		return
@@ -2599,13 +2658,8 @@ append_magic_map_completion :: proc(
 		append(results, CompletionResult{completion_item = item})
 	}
 
-	remove_range := common.Range {
-		start = range.start,
-		end   = range.end,
-	}
-
 	remove_edit := TextEdit {
-		range   = remove_range,
+		range   = ranges.remove,
 		newText = "",
 	}
 
@@ -2628,7 +2682,7 @@ append_magic_map_completion :: proc(
 			additionalTextEdits = additionalTextEdits,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("for ${{1:k}}, ${{2:v}} in %v {{\n\t$0 \n}}", dereferenced_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			insertTextFormat = .Snippet,
 			InsertTextMode = .adjustIndentation,
@@ -2645,7 +2699,7 @@ append_magic_map_completion :: proc(
 			label = "len",
 			kind = .Function,
 			detail = "len",
-			textEdit = TextEdit{newText = text, range = {start = range.end, end = range.end}},
+			textEdit = TextEdit{newText = text, range = ranges.replace},
 			additionalTextEdits = additionalTextEdits,
 		}
 
@@ -2660,7 +2714,7 @@ append_magic_map_completion :: proc(
 			label = "cap",
 			kind = .Function,
 			detail = "cap",
-			textEdit = TextEdit{newText = text, range = {start = range.end, end = range.end}},
+			textEdit = TextEdit{newText = text, range = ranges.replace},
 			additionalTextEdits = additionalTextEdits,
 		}
 
@@ -2684,7 +2738,7 @@ append_magic_map_completion :: proc(
 			detail = name,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("%s(%v)", name, ptr_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			additionalTextEdits = additionalTextEdits,
 		}
@@ -2702,7 +2756,7 @@ append_magic_map_completion :: proc(
 			additionalTextEdits = additionalTextEdits,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("%s(%v, $0)", name, ptr_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			insertTextFormat = .Snippet,
 			InsertTextMode = .adjustIndentation,
@@ -2714,6 +2768,10 @@ append_magic_map_completion :: proc(
 
 get_expression_string_from_position_context :: proc(position_context: ^DocumentPositionContext) -> string {
 	src := position_context.file.src
+	if position_context.selector != nil {
+		return src[position_context.selector.pos.offset:position_context.selector.end.offset]
+	}
+
 	if position_context.call != nil {
 		if call_expr, ok := position_context.call.derived.(^ast.Call_Expr); ok {
 			if position_in_node(call_expr.expr, position_context.position) {
@@ -2721,10 +2779,6 @@ get_expression_string_from_position_context :: proc(position_context: ^DocumentP
 			}
 		}
 
-	}
-
-	if position_context.selector != nil {
-		return src[position_context.selector.pos.offset:position_context.selector.end.offset]
 	}
 
 	if position_context.field != nil {
@@ -2745,19 +2799,14 @@ append_magic_array_like_completion :: proc(
 		return
 	}
 
-	range, ok := get_range_from_selection_start_to_dot(position_context)
+	ranges, ok := get_selector_completion_ranges(position_context)
 
 	if !ok {
 		return
 	}
 
-	remove_range := common.Range {
-		start = range.start,
-		end   = range.end,
-	}
-
 	remove_edit := TextEdit {
-		range   = remove_range,
+		range   = ranges.remove,
 		newText = "",
 	}
 
@@ -2779,7 +2828,7 @@ append_magic_array_like_completion :: proc(
 			label = "len",
 			kind = .Function,
 			detail = "len",
-			textEdit = TextEdit{newText = text, range = {start = range.end, end = range.end}},
+			textEdit = TextEdit{newText = text, range = ranges.replace},
 			additionalTextEdits = additionalTextEdits,
 		}
 
@@ -2795,7 +2844,7 @@ append_magic_array_like_completion :: proc(
 			additionalTextEdits = additionalTextEdits,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("for i in %v {{\n\t$0 \n}}", dereferenced_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			insertTextFormat = .Snippet,
 			InsertTextMode = .adjustIndentation,
@@ -2817,7 +2866,7 @@ append_magic_array_like_completion :: proc(
 			label = "cap",
 			kind = .Function,
 			detail = "cap",
-			textEdit = TextEdit{newText = text, range = {start = range.end, end = range.end}},
+			textEdit = TextEdit{newText = text, range = ranges.replace},
 			additionalTextEdits = additionalTextEdits,
 		}
 
@@ -2851,7 +2900,7 @@ append_magic_array_like_completion :: proc(
 			detail = name,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("%s(%v)", name, ptr_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			additionalTextEdits = additionalTextEdits,
 		}
@@ -2882,7 +2931,7 @@ append_magic_array_like_completion :: proc(
 			additionalTextEdits = additionalTextEdits,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("%s(%v, $0)", name, ptr_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			insertTextFormat = .Snippet,
 			InsertTextMode = .adjustIndentation,
@@ -2897,19 +2946,14 @@ append_magic_union_completion :: proc(
 	receiver: string,
 	items: ^[dynamic]CompletionResult,
 ) {
-	range, ok := get_range_from_selection_start_to_dot(position_context)
+	ranges, ok := get_selector_completion_ranges(position_context)
 
 	if !ok {
 		return
 	}
 
-	remove_range := common.Range {
-		start = range.start,
-		end   = range.end,
-	}
-
 	remove_edit := TextEdit {
-		range   = remove_range,
+		range   = ranges.remove,
 		newText = "",
 	}
 
@@ -2925,7 +2969,7 @@ append_magic_union_completion :: proc(
 			additionalTextEdits = additionalTextEdits,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("switch v in %v {{\n\t$0 \n}}", receiver),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			insertTextFormat = .Snippet,
 			InsertTextMode = .adjustIndentation,
