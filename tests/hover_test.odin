@@ -2848,6 +2848,26 @@ ast_hover_proc_directives :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_hover_proc_type_assert_directive :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		f{*}oo :: proc() #type_assert {}
+	`,
+	}
+	test.expect_hover(t, &source, "test.foo :: proc() #type_assert")
+}
+
+@(test)
+ast_hover_proc_no_type_assert_directive :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		f{*}oo :: proc() #no_type_assert {}
+	`,
+	}
+	test.expect_hover(t, &source, "test.foo :: proc() #no_type_assert")
+}
+
+@(test)
 ast_hover_proc_attributes :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test

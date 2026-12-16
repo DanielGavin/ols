@@ -644,7 +644,7 @@ ast_generic_make_slice :: proc(t: ^testing.T) {
 		Context :: struct {
 			allocator: Allocator,
 		}
-		make_slice :: proc($T: typeid/[]$E, #any_int len: int, allocator := context.allocator, loc := #caller_location) -> (T, Allocator_Error) #optional_second {
+		make_slice :: proc($T: typeid/[]$E, #any_int len: int, allocator := context.allocator, loc := #caller_location) -> (T, Allocator_Error) #optional_allocator_error {
 		}
 
 		My_Struct :: struct {
@@ -929,15 +929,15 @@ ast_generic_make_completion :: proc(t: ^testing.T) {
 		make :: proc{
 			make_dynamic_array_len,
 		};
-		make_slice :: proc($T: typeid/[]$E, #any_int len: int, loc := #caller_location) -> (T, Allocator_Error) #optional_second {
+		make_slice :: proc($T: typeid/[]$E, #any_int len: int, loc := #caller_location) -> (T, Allocator_Error) #optional_allocator_error {
 		}
 		make_map :: proc($T: typeid/map[$K]$E, #any_int cap: int = DEFAULT_RESERVE_CAPACITY, loc := #caller_location) -> T {
 		}
-		make_dynamic_array :: proc($T: typeid/[dynamic]$E, loc := #caller_location) -> (T, Allocator_Error) #optional_second {		
+		make_dynamic_array :: proc($T: typeid/[dynamic]$E, loc := #caller_location) -> (T, Allocator_Error) #optional_allocator_error {
 		}
-		make_dynamic_array_len :: proc($T: typeid/[dynamic]$E, #any_int len: int, loc := #caller_location) -> (T, Allocator_Error) #optional_second {
+		make_dynamic_array_len :: proc($T: typeid/[dynamic]$E, #any_int len: int, loc := #caller_location) -> (T, Allocator_Error) #optional_allocator_error {
 		}
-		make_dynamic_array_len_cap :: proc($T: typeid/[dynamic]$E, #any_int len: int, #any_int cap: int, loc := #caller_location) -> (T, Allocator_Error) #optional_second {
+		make_dynamic_array_len_cap :: proc($T: typeid/[dynamic]$E, #any_int len: int, #any_int cap: int, loc := #caller_location) -> (T, Allocator_Error) #optional_allocator_error {
 		}
 
 		My_Struct :: struct {
@@ -972,11 +972,11 @@ ast_generic_make_completion_2 :: proc(t: ^testing.T) {
 		}
 		make_map :: proc($T: typeid/map[$K]$E, #any_int cap: int = DEFAULT_RESERVE_CAPACITY, loc := #caller_location) -> T {
 		}
-		make_dynamic_array :: proc($T: typeid/[dynamic]$E, loc := #caller_location) -> (T, Allocator_Error) #optional_second {		
+		make_dynamic_array :: proc($T: typeid/[dynamic]$E, loc := #caller_location) -> (T, Allocator_Error) #optional_allocator_error {
 		}
-		make_dynamic_array_len :: proc($T: typeid/[dynamic]$E, #any_int len: int, loc := #caller_location) -> (T, Allocator_Error) #optional_second {
+		make_dynamic_array_len :: proc($T: typeid/[dynamic]$E, #any_int len: int, loc := #caller_location) -> (T, Allocator_Error) #optional_allocator_error {
 		}
-		make_dynamic_array_len_cap :: proc($T: typeid/[dynamic]$E, #any_int len: int, #any_int cap: int, loc := #caller_location) -> (T, Allocator_Error) #optional_second {
+		make_dynamic_array_len_cap :: proc($T: typeid/[dynamic]$E, #any_int len: int, #any_int cap: int, loc := #caller_location) -> (T, Allocator_Error) #optional_allocator_error {
 		}
 
 		My_Struct :: struct {
@@ -1015,11 +1015,11 @@ ast_generic_make_completion_3 :: proc(t: ^testing.T) {
 				}
 				make_map :: proc($T: typeid/map[$K]$E, #any_int cap: int = DEFAULT_RESERVE_CAPACITY, loc := #caller_location) -> T {
 				}
-				make_dynamic_array :: proc($T: typeid/[dynamic]$E, loc := #caller_location) -> (T, Allocator_Error) #optional_second {		
+				make_dynamic_array :: proc($T: typeid/[dynamic]$E, loc := #caller_location) -> (T, Allocator_Error) #optional_allocator_error {
 				}
-				make_dynamic_array_len :: proc($T: typeid/[dynamic]$E, #any_int len: int, loc := #caller_location) -> (T, Allocator_Error) #optional_second {
+				make_dynamic_array_len :: proc($T: typeid/[dynamic]$E, #any_int len: int, loc := #caller_location) -> (T, Allocator_Error) #optional_allocator_error {
 				}
-				make_dynamic_array_len_cap :: proc($T: typeid/[dynamic]$E, #any_int len: int, #any_int cap: int, loc := #caller_location) -> (T, Allocator_Error) #optional_second {
+				make_dynamic_array_len_cap :: proc($T: typeid/[dynamic]$E, #any_int len: int, #any_int cap: int, loc := #caller_location) -> (T, Allocator_Error) #optional_allocator_error {
 				}	
 		`,
 		},
@@ -1900,7 +1900,7 @@ ast_distinct_u32_completion :: proc(t: ^testing.T) {
 ast_new_completion :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package main
-		new :: proc($T: typeid) -> (^T, Allocator_Error) #optional_second {
+		new :: proc($T: typeid) -> (^T, Allocator_Error) #optional_allocator_error {
 		}
 
 		main :: proc() {
@@ -1918,7 +1918,7 @@ ast_new_completion :: proc(t: ^testing.T) {
 ast_new_completion_for_proc_defined :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package main
-		new :: proc($T: typeid) -> (^T, Allocator_Error) #optional_second {
+		new :: proc($T: typeid) -> (^T, Allocator_Error) #optional_allocator_error {
 		}
 
 		main :: proc() {
@@ -1939,7 +1939,7 @@ ast_new_completion_for_proc_defined :: proc(t: ^testing.T) {
 ast_new_clone_completion :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package main
-		new_clone :: proc(data: $T) -> (^T, Allocator_Error) #optional_second {
+		new_clone :: proc(data: $T) -> (^T, Allocator_Error) #optional_allocator_error {
 		}
 
 		Foo :: struct {}
@@ -1983,7 +1983,7 @@ ast_overload_with_procedure_return :: proc(t: ^testing.T) {
 			make_map,
 		}
 
-		make_slice :: proc($T: typeid/[]$E, #any_int len: int) -> (T, Allocator_Error) #optional_second {}
+		make_slice :: proc($T: typeid/[]$E, #any_int len: int) -> (T, Allocator_Error) #optional_allocator_error {}
 		make_map :: proc(a: int) -> int {}
 
 
