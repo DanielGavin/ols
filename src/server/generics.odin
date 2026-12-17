@@ -571,6 +571,11 @@ resolve_generic_function_symbol :: proc(
 		return {}, false
 	}
 
+	old_current_package := ast_context.current_package
+	defer {
+		ast_context.current_package = old_current_package
+	}
+
 	spall.trace(#procedure, proc_symbol.name)
 
 	call_expr := ast_context.call

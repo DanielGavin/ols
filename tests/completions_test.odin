@@ -5672,6 +5672,25 @@ ast_completion_parapoly_struct_with_parapoly_child :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_completion_poly_struct_field_with_proc_type_parameter :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Box :: struct($T: typeid) {
+			value: T,
+			count: int,
+		}
+
+		Foo :: proc(x: $N) {
+			b: Box(N)
+			b.{*}
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, ".", {"Box.$value: $N", "Box.count: int"})
+}
+
+@(test)
 ast_completion_fake_method_simple :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
