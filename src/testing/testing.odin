@@ -223,25 +223,12 @@ source_remove_cursor :: proc(src: ^Source) -> (cursor: common.Position) {
 	return common.get_relative_token_position(marker_pos, transmute([]u8)source^, 0)
 }
 
-expect_signature_labels :: proc(
+check_signature_help :: proc(
 	t: ^testing.T,
-	src: ^Source,
+	help: server.SignatureHelp,
 	expect_labels: []string,
 	expected_active_parameter := -1,
 ) {
-	spall.trace(#procedure)
-
-	cursor := source_remove_cursor(src)
-
-	setup(src)
-	defer teardown(src)
-
-	help, ok := server.get_signature_information(src.document, cursor, &test_config)
-
-	if !ok {
-		log.error("Failed get_signature_information")
-	}
-
 	if len(expect_labels) == 0 && len(help.signatures) > 0 {
 		log.errorf("Expected empty signature label, but received %v", help.signatures)
 	}
@@ -270,6 +257,75 @@ expect_signature_labels :: proc(
 				help.activeParameter,
 			)
 		}
+	}
+}
+
+expect_signature_labels :: proc(
+	t: ^testing.T,
+	src: ^Source,
+	expect_labels: []string,
+	expected_active_parameter := -1,
+) {
+	spall.trace(#procedure)
+
+	cursor := source_remove_cursor(src)
+
+	setup(src)
+	defer teardown(src)
+
+	help, ok := server.get_signature_information(src.document, cursor, &test_config)
+
+	if !ok {
+		log.error("Failed get_signature_information")
+	}
+
+	check_signature_help(t, help, expect_labels, expected_active_parameter)
+}
+
+// Runs signature help across multiple requests, resetting the temp allocator
+// between them like the request loop does. This catches request data that
+// escapes into the document AST through the temp allocator.
+expect_signature_labels_across_requests :: proc(
+	t: ^testing.T,
+	src: ^Source,
+	expect_labels: []string,
+	expected_active_parameter := -1,
+) {
+	spall.trace(#procedure)
+
+	cursor := source_remove_cursor(src)
+
+	setup(src)
+	defer teardown(src)
+
+	old_temp_allocator := context.temp_allocator
+	arena := new(virtual.Arena)
+	defer {
+		context.temp_allocator = old_temp_allocator
+		virtual.arena_destroy(arena)
+		free(arena)
+	}
+	_ = virtual.arena_init_growing(arena)
+	context.temp_allocator = virtual.arena_allocator(arena)
+
+	for request in 0 ..< 2 {
+		if request > 0 {
+			virtual.arena_free_all(arena)
+
+			// Clobber the freed temp memory to make stale pointers visible.
+			clobber := make([]u8, 4096, context.temp_allocator)
+			for &b in clobber {
+				b = 0xAA
+			}
+		}
+
+		help, ok := server.get_signature_information(src.document, cursor, &test_config)
+
+		if !ok {
+			log.error("Failed get_signature_information")
+		}
+
+		check_signature_help(t, help, expect_labels, expected_active_parameter)
 	}
 }
 

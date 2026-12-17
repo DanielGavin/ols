@@ -45,11 +45,15 @@ split_all_field_arguments :: proc(symbol: ^Symbol, allocator := context.temp_all
 		value.orig_arg_types = separate_fields(value.orig_arg_types, allocator)
 	case SymbolStructValue:
 		if value.poly != nil {
-			value.poly.list = separate_fields(value.poly.list, allocator)
+			poly := new_clone(value.poly^, allocator)
+			poly.list = separate_fields(value.poly.list, allocator)
+			value.poly = poly
 		}
 	case SymbolUnionValue:
 		if value.poly != nil {
-			value.poly.list = separate_fields(value.poly.list, allocator)
+			poly := new_clone(value.poly^, allocator)
+			poly.list = separate_fields(value.poly.list, allocator)
+			value.poly = poly
 		}
 	}
 }
@@ -60,7 +64,7 @@ separate_fields :: proc(list: []^ast.Field, allocator := context.allocator) -> [
 		if arg == nil {
 			continue
 		}
-		if len(arg.names) == 1 {
+		if len(arg.names) <= 1 {
 			append(&fields, arg)
 			continue
 		}
