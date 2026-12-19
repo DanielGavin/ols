@@ -4,10 +4,7 @@ if [[ $1 == "single_test" ]]
 then
     shift
 
-    #BUG in odin test, it makes the executable with the same name as a folder and gets confused.
-    cd tests
-
-    odin test ../tests -collection:src=../src -define:ODIN_TEST_NAMES="$@" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
+    odin test tests -collection:src=src -define:ODIN_TEST_NAMES="$@" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 
     if ([ $? -ne 0 ])
     then
@@ -22,10 +19,7 @@ if [[ $1 == "test" ]]
 then
     shift
 
-    #BUG in odin test, it makes the executable with the same name as a folder and gets confused.
-    cd tests
-
-    odin test ../tests -collection:src=../src "$@" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
+    odin test tests -collection:src=src "$@" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 
     if ([ $? -ne 0 ])
     then
@@ -40,10 +34,7 @@ if [[ $1 == "build_test" ]]
 then
     shift
 
-    #BUG in odin test, it makes the executable with the same name as a folder and gets confused.
-    cd tests
-
-    odin build ../tests -build-mode:test -collection:src=../src "$@" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
+    odin build tests -build-mode:test -collection:src=src "$@" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 
     if ([ $? -ne 0 ])
     then
