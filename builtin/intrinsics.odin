@@ -12,6 +12,20 @@ matrix_flatten   :: proc(m: $T/matrix[$R, $C]$E)    -> [R*C]E ---
 // Types
 soa_struct :: proc($N: int, $T: typeid) -> type/#soa[N]T
 
+// Fast Math
+// The flags that can be passed to the `@(fast_math=...)` attribute.
+Fast_Math_Flag :: enum u8 {
+	Allow_Reassoc,
+	No_NaNs,
+	No_Infs,
+	No_Signed_Zeros,
+	Allow_Reciprocal,
+	Allow_Contract,
+	Approx_Func,
+}
+
+Fast_Math_Flags :: distinct bit_set[Fast_Math_Flag; u32]
+
 // Volatile
 volatile_load  :: proc(dst: ^$T) -> T ---
 volatile_store :: proc(dst: ^$T, val: T) ---
@@ -29,6 +43,20 @@ alloca             :: proc(size, align: int) -> [^]u8 ---
 cpu_relax          :: proc() ---
 read_cycle_counter :: proc() -> i64 ---
 read_cycle_counter_frequency :: proc() -> i64 ---
+
+// Stack and return addresses
+// `level` 0 is the current procedure, 1 its caller, and so on. An inlined procedure has no frame of its own.
+// A level above 0 follows the saved frame pointers, so it is only reliable when every frame in between keeps one,
+// and it is not allowed on Windows amd64 targets, where frames can only be walked with the unwind tables.
+
+// The address the procedure at `level` returns to. Not allowed on wasm targets.
+return_address :: proc(#const level: u32 = 0) -> rawptr ---
+// The address of the stack frame of the procedure at `level`. A level above 0 is not allowed on wasm targets.
+frame_address  :: proc(#const level: u32 = 0) -> rawptr ---
+// The current value of the stack pointer
+stack_pointer  :: proc() -> rawptr ---
+// The address of the slot holding the current procedure's return address. amd64, i386, and arm64 targets only.
+address_of_return_address :: proc() -> ^rawptr ---
 
 count_ones           :: proc(x: $T) -> T where type_is_integer(T) || type_is_simd_vector(T) ---
 count_zeros          :: proc(x: $T) -> T where type_is_integer(T) || type_is_simd_vector(T) ---
@@ -77,6 +105,13 @@ expect   :: proc(val, expected_val: $T) -> T ---
 likely   :: proc(val: $T) -> T where type_is_boolean(T) ---
 unlikely :: proc(val: $T) -> T where type_is_boolean(T) ---
 
+// For `#unroll(N, tail=...)`: how the elements left over from the groups of N are run
+Unroll_Tail :: enum {
+	Loop     = 0, // A loop of one copy (the default)
+	Unrolled = 1, // Up to N-1 copies, which leave the loop when nothing is left
+	None     = 2, // None may be left over. Leftovers panic like an index out of bounds, or are skipped without bounds checks.
+}
+
 // Linux and Darwin Only
 syscall :: proc(id: uintptr, args: ..uintptr) -> uintptr ---
 // FreeBSD, NetBSD, et cetera
@@ -84,13 +119,23 @@ syscall_bsd :: proc(id: uintptr, args: ..uintptr) -> (uintptr, bool) ---
 
 
 // Atomics
+// Also for `@(synchronizes=...)` on a procedure which acts as an atomic operation with that ordering on what its first
+// argument points to, e.g. `.Acquire` for taking a lock and `.Release` for releasing it: -vet-atomic-access takes plain
+// reads and writes after an acquire, and plain writes before a release, to be synchronized. `@(synchronizes_shared=...)`,
+// as for a shared lock, synchronizes only plain reads.
 Atomic_Memory_Order :: enum {
-    Relaxed = 0, // Unordered
-    Consume = 1, // Monotonic
-    Acquire = 2,
-    Release = 3,
-    Acq_Rel = 4,
-    Seq_Cst = 5,
+	Relaxed = 0, // Unordered
+	Consume = 1, // Monotonic
+	Acquire = 2,
+	Release = 3,
+	Acq_Rel = 4,
+	Seq_Cst = 5,
+}
+
+// For `@(futex=...)` on a procedure, which waits on or wakes what its first parameter points to
+Futex_Operation :: enum {
+	Wait = 0, // Atomically compares it with what is expected, with no ordering, and sleeps while they are equal
+	Wake = 1, // Wakes what waits on it, without accessing it
 }
 
 atomic_type_is_lock_free :: proc($T: typeid) -> bool ---
@@ -172,6 +217,7 @@ type_is_dynamic_array    :: proc($T: typeid) -> bool ---
 type_is_map              :: proc($T: typeid) -> bool ---
 type_is_struct           :: proc($T: typeid) -> bool ---
 type_is_union            :: proc($T: typeid) -> bool ---
+type_is_raw_union        :: proc($T: typeid) -> bool ---
 type_is_enum             :: proc($T: typeid) -> bool ---
 type_is_proc             :: proc($T: typeid) -> bool ---
 type_is_bit_set          :: proc($T: typeid) -> bool ---
@@ -199,6 +245,7 @@ type_variant_index_of     :: proc($U, $V: typeid)          -> int     where type
 
 type_bit_set_elem_type       :: proc($T: typeid) -> typeid where type_is_bit_set(T) ---
 type_bit_set_underlying_type :: proc($T: typeid) -> typeid where type_is_bit_set(T) ---
+type_bit_set_backing_type    :: proc($T: typeid) -> type  where type_is_bit_set(T) ---
 
 type_has_field  :: proc($T: typeid, $name: string) -> bool ---
 type_field_type :: proc($T: typeid, $name: string) -> typeid ---
@@ -228,7 +275,11 @@ type_is_superset_of :: proc($Super, $Sub: typeid) -> bool ---
 
 type_field_index_of :: proc($T: typeid, $name: string) -> uintptr ---
 
-type_fixed_capacity_dynamic_array_len_offset :: proc($T: typeid/[dynamic; $N]$E) -> uintptr ---
+// T is `[dynamic; N]E` or `#soa[dynamic; N]E`
+type_fixed_capacity_dynamic_array_len_offset :: proc($T: typeid) -> uintptr ---
+
+// A pointer to a read-only table of the element size of each field of the #soa type T, in order
+type_soa_field_sizes :: proc($T: typeid) -> ^[N]int ---
 
 // "Contiguous" means that the set of enum constants, when sorted, have a difference of either 0 or 1 between consecutive values.
 // This is the exact opposite of "sparse".
@@ -246,6 +297,8 @@ type_merge :: proc($U, $V: typeid) -> typeid where type_is_union(U), type_is_uni
 type_integer_to_unsigned :: proc($T: typeid) -> type where type_is_integer(T), !type_is_unsigned(T) ---
 type_integer_to_signed   :: proc($T: typeid) -> type where type_is_integer(T), type_is_unsigned(T) ---
 
+// Directional: true when U contains every field of V, matched on name and type.
+// Swapping the arguments can change the answer, and an empty V will return true.
 type_has_shared_fields :: proc($U, $V: typeid) -> bool where type_is_struct(U), type_is_struct(V) ---
 
 
@@ -350,8 +403,8 @@ simd_trunc   :: proc(a: #simd[N]any_float) -> #simd[N]any_float ---
 // rounding to the nearest integral value; if two values are equally near, rounds to the even one
 simd_nearest :: proc(a: #simd[N]any_float) -> #simd[N]any_float ---
 
-simd_approx_recip      :: proc(x: #simd[N]T) -> #simd[N]T where type_is_float(T)) ---
-simd_approx_recip_sqrt :: proc(x: #simd[N]T) -> #simd[N]T where type_is_float(T)) ---
+simd_approx_recip      :: proc(x: #simd[N]T) -> #simd[N]T where type_is_float(T) ---
+simd_approx_recip_sqrt :: proc(x: #simd[N]T) -> #simd[N]T where type_is_float(T) ---
 
 simd_to_bits        :: proc(v: #simd[N]T) -> #simd[N]Integer where size_of(T) == size_of(Integer), type_is_unsigned(Integer) ---
 simd_to_bits_signed :: proc(v: #simd[N]T) -> #simd[N]Integer where size_of(T) == size_of(Integer), !type_is_unsigned(Integer) ---
@@ -361,6 +414,11 @@ simd_lanes_reverse :: proc(a: #simd[N]T) -> #simd[N]T ---
 
 simd_lanes_rotate_left  :: proc(a: #simd[N]T, $offset: int) -> #simd[N]T ---
 simd_lanes_rotate_right :: proc(a: #simd[N]T, $offset: int) -> #simd[N]T ---
+
+// the rotates with zeroes shifted in, e.g. shift_left(a, 1) == {a[1], a[2], a[3], 0}
+// offset must not be negative. An offset of N or more gives all zeroes.
+simd_lanes_shift_left  :: proc(a: #simd[N]T, $offset: int) -> #simd[N]T ---
+simd_lanes_shift_right :: proc(a: #simd[N]T, $offset: int) -> #simd[N]T ---
 
 // return {b[0], a[1], b[2], a[3], ...}
 simd_odd_even :: proc(a, b: #simd[N]T) -> #simd[N]T ---
@@ -409,6 +467,11 @@ wasm_memory_atomic_notify32 :: proc(ptr: ^u32, waiters: u32) -> (waiters_woken_u
 x86_cpuid  :: proc(ax, cx: u32) -> (eax, ebx, ecx, edx: u32) ---
 x86_xgetbv :: proc(cx: u32) -> (eax, edx: u32) ---
 
+// Builds the shuffle mask of an x86 `_mm_shuffle_*` instruction from the
+// indices of the four elements to pick, each of which has to be in the range
+// `0..<4`.
+simd_x86__MM_SHUFFLE :: proc(a, b, c, d: int) -> int ---
+
 
 // C specific things
 c_va_list  :: struct{/*platform specific implementation*/}
@@ -431,12 +494,17 @@ objc_Class        :: ^objc_class
 objc_Ivar         :: ^objc_ivar
 objc_instancetype :: distinct objc_id
 
+// The first argument is the type of the return value, or `nil`. The second
+// argument is the receiver, the third one is the name of the selector, and the
+// remaining ones are the arguments of the message.
+objc_send              :: proc($T: type, self: objc_id, selector: string, args: ..any) -> $T ---
+
 objc_find_selector     :: proc($name: string) -> objc_SEL   ---
 objc_register_selector :: proc($name: string) -> objc_SEL   ---
 objc_find_class        :: proc($name: string) -> objc_Class ---
 objc_register_class    :: proc($name: string) -> objc_Class ---
 objc_ivar_get          :: proc(self: ^$T) -> ^$U ---
-objc_block             :: proc(invoke: $T, ..any) -> ^Objc_Block(T) where type_is_proc(T) ---
+objc_block             :: proc(invoke: $T, args: ..any) -> ^Objc_Block(T) where type_is_proc(T) ---
 objc_super             :: proc(obj: ^$T) -> ^$U where type_is_subtype_of(T, objc_object) && type_is_subtype_of(U, objc_object) ---
 
 valgrind_client_request :: proc(default: uintptr, request: uintptr, a0, a1, a2, a3, a4: uintptr) -> uintptr ---
