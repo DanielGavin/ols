@@ -5864,6 +5864,57 @@ ast_completion_fake_method_proc_group_single_arg_cursor_position :: proc(t: ^tes
 }
 
 @(test)
+ast_completion_fake_method_grouped_args_cursor_position :: proc(t: ^testing.T) {
+	// Parameters grouped as `a, b: int` are a single ast.Field with multiple names.
+	// The fake method still takes more than just the receiver, so the cursor
+	// placeholder must stay inside the parentheses.
+	source := test.Source {
+		main = `package test
+		import "methods"
+		main :: proc() {
+			n: int
+			n.{*}
+		}
+		`,
+		packages = {
+			{
+				pkg = "methods",
+				source = `package methods
+		grouped :: proc(a, b: int) {}
+		`,
+			},
+		},
+		config = {enable_fake_method = true},
+	}
+	test.expect_completion_edit_text(t, &source, ".", "grouped", "methods.grouped(n$0)")
+}
+
+@(test)
+ast_completion_fake_method_proc_group_grouped_args_cursor_position :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		import "methods"
+		main :: proc() {
+			n: int
+			n.{*}
+		}
+		`,
+		packages = {
+			{
+				pkg = "methods",
+				source = `package methods
+		grouped_a :: proc(a, b: int) {}
+		grouped_b :: proc(a, b: int) {}
+		grouped :: proc { grouped_a, grouped_b }
+		`,
+			},
+		},
+		config = {enable_fake_method = true},
+	}
+	test.expect_completion_edit_text(t, &source, ".", "grouped", "methods.grouped(n$0)")
+}
+
+@(test)
 ast_completion_fake_method_using_subtype :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
