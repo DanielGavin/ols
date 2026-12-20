@@ -278,7 +278,7 @@ add_proc_method_completion :: proc(
 		receiver,
 		references,
 		dereferences,
-		len(value.arg_types) > 1,
+		proc_total_arg_count(value) > 1,
 		remove_edit,
 		replace_range,
 		results,
@@ -330,7 +330,7 @@ add_proc_group_method_completion :: proc(
 			continue
 		}
 		if proc_val, is_proc_val := member.value.(SymbolProcedureValue); is_proc_val {
-			if len(proc_val.arg_types) > 1 {
+			if proc_total_arg_count(proc_val) > 1 {
 				has_additional_args = true
 				break
 			}
