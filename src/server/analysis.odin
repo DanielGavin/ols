@@ -771,8 +771,9 @@ get_unnamed_arg_count :: proc(args: []^ast.Expr) -> int {
 }
 
 Candidate :: struct {
-	symbol: Symbol,
-	score:  int,
+	symbol:           Symbol,
+	score:            int,
+	missing_required: int,
 }
 
 get_top_candiate :: proc(candidates: []Candidate) -> (Candidate, bool) {
@@ -816,6 +817,86 @@ CallArg :: struct {
 	is_poly_type:      bool,
 }
 
+@(private = "file")
+strip_call_wrappers :: proc(expr: ^ast.Expr) -> (inner: ^ast.Expr, drop_optional_ok: bool) {
+	inner = expr
+	loop: for inner != nil {
+		#partial switch v in inner.derived {
+		case ^ast.Paren_Expr:
+			inner = v.expr
+			continue loop
+		case ^ast.Or_Return_Expr:
+			inner = v.expr
+			drop_optional_ok = true
+			continue loop
+		case ^ast.Or_Branch_Expr:
+			inner = v.expr
+			drop_optional_ok = true
+			continue loop
+		}
+		break loop
+	}
+	return
+}
+
+@(private = "file")
+is_bool_type_expr :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> bool {
+	symbol, ok := resolve_call_arg_type_expression(ast_context, expr)
+	if !ok {
+		return false
+	}
+	basic, is_basic := symbol.value.(SymbolBasicValue)
+	if !is_basic || basic.ident == nil {
+		return false
+	}
+	return basic.ident.name == "bool"
+}
+
+@(private = "file")
+make_call_arg_from_type_expr :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> (CallArg, bool) {
+	call_arg := CallArg {
+		value_expr = expr,
+	}
+	if expr == nil {
+		return call_arg, false
+	}
+	symbol, ok := resolve_call_arg_type_expression(ast_context, expr)
+	if !ok {
+		return call_arg, false
+	}
+	call_arg.symbol = symbol
+	call_arg.has_symbol = true
+	call_arg.is_constant = symbol.type == .Constant && !(.Mutable in symbol.flags)
+	if _, is_poly := symbol.value.(SymbolPolyTypeValue); is_poly {
+		call_arg.is_poly_type = true
+	}
+	return call_arg, true
+}
+
+@(private = "file")
+append_call_result_args :: proc(
+	ast_context: ^AstContext,
+	result_types: []^ast.Expr,
+	named: bool,
+	name: string,
+	value_expr: ^ast.Expr,
+	results: ^[dynamic]CallArg,
+) -> bool {
+	for result_type in result_types {
+		call_arg, ok := make_call_arg_from_type_expr(ast_context, result_type)
+		if !ok {
+			return false
+		}
+		if named {
+			call_arg.named = true
+			call_arg.name = name
+			call_arg.value_expr = value_expr
+		}
+		append(results, call_arg)
+	}
+	return true
+}
+
 // Returns false if any of the arguments fail to resolve
 expand_call_args :: proc(ast_context: ^AstContext, call: ^ast.Call_Expr) -> ([]CallArg, bool) {
 	old_current_package := ast_context.current_package
@@ -847,7 +928,6 @@ expand_call_args :: proc(ast_context: ^AstContext, call: ^ast.Call_Expr) -> ([]C
 			return true
 		}
 
-
 		//named parameter
 		if field, ok := arg.derived.(^ast.Field_Value); ok {
 			call_arg.named = true
@@ -860,6 +940,12 @@ expand_call_args :: proc(ast_context: ^AstContext, call: ^ast.Call_Expr) -> ([]C
 		} else if used_named^ {
 			log.error("Expected name parameter after starting named parmeter phase")
 			return false
+		}
+
+		if _, ok := call_arg.value_expr.derived.(^ast.Bad_Expr); ok {
+			call_arg.bad_expr = true
+			append(results, call_arg)
+			return true
 		}
 
 		if ident, ok := call_arg.value_expr.derived.(^ast.Ident); ok && ident.name == "nil" {
@@ -875,44 +961,88 @@ expand_call_args :: proc(ast_context: ^AstContext, call: ^ast.Call_Expr) -> ([]C
 			return true
 		}
 
+		inner, drop_optional_ok := strip_call_wrappers(call_arg.value_expr)
+
+		if call_expr, is_call := inner.derived.(^ast.Call_Expr); is_call {
+			symbol, ok := resolve_call_arg_type_expression(ast_context, inner)
+			if !ok {
+				return false
+			}
+			if _, is_proc := symbol.value.(SymbolProcedureValue); is_proc {
+				result_types := get_proc_return_types(ast_context, symbol, call_expr, true)
+				if drop_optional_ok && len(result_types) >= 2 &&
+				   is_bool_type_expr(ast_context, result_types[len(result_types) - 1]) {
+					result_types = result_types[:len(result_types) - 1]
+				}
+				if len(result_types) == 0 {
+					return false
+				}
+				if call_arg.named && len(result_types) != 1 {
+					return false
+				}
+				return append_call_result_args(
+					ast_context,
+					result_types,
+					call_arg.named,
+					call_arg.name,
+					call_arg.value_expr,
+					results,
+				)
+			}
+
+			call_arg.symbol = symbol
+			call_arg.has_symbol = true
+			call_arg.is_constant = symbol.type == .Constant && !(.Mutable in symbol.flags)
+			if _, is_poly := symbol.value.(SymbolPolyTypeValue); is_poly {
+				call_arg.is_poly_type = true
+			}
+			append(results, call_arg)
+			return true
+		}
+
+		if selector_call, is_selector_call := inner.derived.(^ast.Selector_Call_Expr); is_selector_call {
+			selector := Symbol{}
+			old_use_locals := ast_context.use_locals
+			ast_context.use_locals = true
+			selector_ok := internal_resolve_type_expression(ast_context, selector_call.expr, &selector)
+			ast_context.use_locals = old_use_locals
+
+			if selector_ok {
+				if _, is_proc := selector.value.(SymbolProcedureValue); is_proc {
+					result_types := get_proc_return_types(ast_context, selector, selector_call.call, true)
+					if drop_optional_ok && len(result_types) >= 2 &&
+					   is_bool_type_expr(ast_context, result_types[len(result_types) - 1]) {
+						result_types = result_types[:len(result_types) - 1]
+					}
+					if len(result_types) == 0 {
+						return false
+					}
+					if call_arg.named && len(result_types) != 1 {
+						return false
+					}
+					return append_call_result_args(
+						ast_context,
+						result_types,
+						call_arg.named,
+						call_arg.name,
+						call_arg.value_expr,
+						results,
+					)
+				}
+			}
+		}
+
 		if symbol, ok := resolve_call_arg_type_expression(ast_context, call_arg.value_expr); ok {
 			call_arg.symbol = symbol
 			call_arg.has_symbol = true
 			call_arg.is_constant = symbol.type == .Constant && !(.Mutable in symbol.flags)
 			if _, ok := symbol.value.(SymbolPolyTypeValue); ok {
 				call_arg.is_poly_type = true
-				append(results, call_arg)
-				return true
-			} else if v, ok := symbol.value.(SymbolProcedureValue); ok {
-				if _, ok := call_arg.value_expr.derived.(^ast.Call_Expr); ok {
-					if len(v.return_types) == 0 {
-						return false
-					}
-					for arg in v.return_types {
-						expr := arg.type
-						if expr == nil {
-							expr = arg.default_value
-						}
-
-						if !append_arg(ast_context, expr, results, used_named) {
-							return false
-						}
-					}
-					return true
-
-				} else {
-					append(results, call_arg)
-					return true
-				}
-			} else {
-				append(results, call_arg)
-				return true
 			}
-		} else {
-			return false
+			append(results, call_arg)
+			return true
 		}
-
-		return true
+		return false
 	}
 
 	all_valid := true
@@ -1172,6 +1302,219 @@ proc_symbols_compatible :: proc(ast_context: ^AstContext, actual, expected: Symb
 	return true
 }
 
+@(private = "file")
+Proc_Param_Slot :: struct {
+	field:        ^ast.Field,
+	orig_field:   ^ast.Field,
+	name:         string,
+	field_index:  int,
+	is_variadic:  bool,
+	has_default:  bool,
+}
+
+@(private = "file")
+proc_param_slots :: proc(procedure: SymbolProcedureValue) -> []Proc_Param_Slot {
+	slots := make([dynamic]Proc_Param_Slot, context.temp_allocator)
+	for field, field_index in procedure.arg_types {
+		if field == nil {
+			continue
+		}
+		orig_field := field
+		if field_index < len(procedure.orig_arg_types) && procedure.orig_arg_types[field_index] != nil {
+			orig_field = procedure.orig_arg_types[field_index]
+		}
+		is_variadic := false
+		if field.type != nil {
+			if _, ok := field.type.derived.(^ast.Ellipsis); ok {
+				is_variadic = true
+			}
+		}
+		has_default := field.default_value != nil
+		slot_count := max(1, len(field.names))
+		for j in 0 ..< slot_count {
+			name := ""
+			if j < len(field.names) {
+				if ident, ok := field.names[j].derived.(^ast.Ident); ok {
+					name = ident.name
+				}
+			}
+			append(
+				&slots,
+				Proc_Param_Slot {
+					field = field,
+					orig_field = orig_field,
+					name = name,
+					field_index = field_index,
+					is_variadic = is_variadic,
+					has_default = has_default,
+				},
+			)
+		}
+	}
+	return slots[:]
+}
+
+@(private = "file")
+proc_param_slot_index_by_name :: proc(slots: []Proc_Param_Slot, name: string) -> (int, bool) {
+	if name == "" || name == "_" {
+		return 0, false
+	}
+	for slot, i in slots {
+		if slot.name == name {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+@(private = "file")
+match_call_arg_to_proc_param :: proc(
+	ast_context: ^AstContext,
+	procedure: SymbolProcedureValue,
+	slot: Proc_Param_Slot,
+	call_arg: CallArg,
+	expected_expr: ^ast.Expr,
+	candidate: ^Candidate,
+) -> bool {
+	if call_arg.bad_expr {
+		return true
+	}
+	if call_arg.is_poly_type {
+		return true
+	}
+	if !call_arg.has_symbol && call_arg.implicit_selector == nil && !call_arg.is_nil {
+		return true
+	}
+
+	if proc_arg_is_value_poly(procedure, slot.field_index) && !call_arg.is_constant {
+		return false
+	}
+
+	arg_symbol := resolve_call_arg_type_expression(ast_context, expected_expr) or_return
+
+	// TODO: check intrinsics for parapoly types?
+	if _, is_poly := arg_symbol.value.(SymbolPolyTypeValue); is_poly {
+		candidate.score += 1
+		return true
+	}
+
+	if call_arg.implicit_selector != nil {
+		if call_arg.implicit_selector.field.name == "_" {
+			return true
+		}
+		if value, ok := arg_symbol.value.(SymbolEnumValue); ok {
+			for name in value.names {
+				if call_arg.implicit_selector.field.name == name {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	if call_arg.is_nil {
+		return is_valid_nil_symbol(arg_symbol)
+	}
+
+	if untyped, is_untyped := call_arg.symbol.value.(SymbolUntypedValue); is_untyped {
+		literal_score, compatible, handled := untyped_basic_match_score(untyped, arg_symbol)
+		if handled {
+			if !compatible {
+				return false
+			}
+			candidate.score += literal_score
+			return true
+		}
+	}
+
+	if !is_symbol_same_typed(ast_context, call_arg.symbol, arg_symbol, slot.field.flags) {
+		if _, actual_is_proc := call_arg.symbol.value.(SymbolProcedureValue); actual_is_proc {
+			if _, expected_is_proc := arg_symbol.value.(SymbolProcedureValue); expected_is_proc {
+				if proc_symbols_compatible(ast_context, call_arg.symbol, arg_symbol) {
+					return true
+				}
+			}
+		}
+
+		found := false
+		// Are we a union variant
+		if value, ok := arg_symbol.value.(SymbolUnionValue); ok {
+			for variant in value.types {
+				symbol, ok := resolve_type_expression(ast_context, variant)
+				if !ok {
+					continue
+				}
+				if is_symbol_same_typed(ast_context, call_arg.symbol, symbol, slot.field.flags) {
+					// matching union types are a low priority
+					candidate.score = 1000000
+					found = true
+					break
+				}
+			}
+		}
+
+		// Do we contain a using that matches
+		if value, ok := call_arg.symbol.value.(SymbolStructValue); ok {
+			using_score := 1000000
+			for k in value.usings {
+				symbol, resolved := resolve_type_expression(ast_context, value.types[k])
+				if !resolved {
+					continue
+				}
+
+				// foo :: proc (bar: ^Bar)       — level 1 (arg_symbol)
+				// baz: struct {using bar: ^Bar} — level 1 (symbol)
+				// foo(&baz)                     — level 1 (call_arg.symbol)
+				if is_symbol_same_typed(ast_context, symbol, arg_symbol, slot.field.flags) {
+					using_score = min(k, using_score)
+					found = true
+					continue
+				}
+
+				// foo :: proc (bar: ^Bar)      — level 1 (arg_symbol)
+				// baz: struct {using bar: Bar} — level 0 (symbol)
+				// foo(&baz)                    — level 1 (call_arg.symbol)
+				if call_arg.symbol.pointers != symbol.pointers {
+					symbol.pointers = call_arg.symbol.pointers
+					if is_symbol_same_typed(ast_context, symbol, arg_symbol, slot.field.flags) {
+						using_score = min(k, using_score)
+						found = true
+					}
+				}
+			}
+			candidate.score = using_score
+		}
+
+		if !found {
+			// If still not found, resolve to the base type and see if it matches
+			orig_arg: ^ast.Expr = nil
+			if slot.orig_field != nil {
+				orig_arg = slot.orig_field.type
+				if orig_arg == nil {
+					orig_arg = slot.orig_field.default_value
+				}
+			}
+			bypass_distinct := expr_contains_poly(orig_arg)
+			resolved_call_arg := resolve_base_symbol(ast_context, call_arg.symbol, bypass_distinct)
+			resolved_expected_arg := resolve_base_symbol(ast_context, arg_symbol)
+			resolved_call_arg.pointers = call_arg.symbol.pointers
+			resolved_expected_arg.pointers = arg_symbol.pointers
+			if !is_symbol_same_typed(
+				ast_context,
+				resolved_call_arg,
+				resolved_expected_arg,
+				slot.field.flags,
+			) {
+				return false
+			}
+
+			candidate.score += 1
+		}
+	}
+
+	return true
+}
+
 /*
 	Figure out which function the call expression is using out of the list from proc group
 */
@@ -1213,6 +1556,18 @@ resolve_function_overload :: proc(ast_context: ^AstContext, group: ^ast.Proc_Gro
 		}
 	}
 
+	vari_expand := call_expr != nil && call_expr.ellipsis.pos.line != 0
+
+	positional_indices := make([dynamic]int, context.temp_allocator)
+	named_indices := make([dynamic]int, context.temp_allocator)
+	for call_arg, arg_index in call_args {
+		if call_arg.named {
+			append(&named_indices, arg_index)
+		} else {
+			append(&positional_indices, arg_index)
+		}
+	}
+
 	args: for arg_expr in group.args {
 		expr := arg_expr
 		// quick fix for evaluating where exprs with the map overloads
@@ -1232,186 +1587,176 @@ resolve_function_overload :: proc(ast_context: ^AstContext, group: ^ast.Proc_Gro
 			continue
 		}
 		if procedure, ok := f.value.(SymbolProcedureValue); ok {
-			i := 0
-			total_arg_count := proc_total_arg_count(procedure)
-			is_variadic := proc_has_variadic_arg(procedure)
-			if call_expr != nil {
-				if !resolve_all_possibilities {
-					if !is_variadic && len(call_args) > total_arg_count {
-						continue
-					}
-				}
-				// Fewer synthesized defaults is a closer match
-				provided := min(len(call_args), total_arg_count)
-				candidate.score += (total_arg_count - provided) * 100
-				if is_variadic && len(call_args) == total_arg_count - 1 {
-					candidate.score += 1
+			slots := proc_param_slots(procedure)
+			variadic_index := -1
+			for slot, slot_index in slots {
+				if slot.is_variadic {
+					variadic_index = slot_index
+					break
 				}
 			}
-			for proc_arg, arg_index in procedure.arg_types {
-				for name in proc_arg.names {
-					orig_arg := procedure.orig_arg_types[arg_index].type
-					if orig_arg == nil {
-						orig_arg = procedure.orig_arg_types[arg_index].default_value
+
+			assigned := make([]int, len(slots), context.temp_allocator)
+			for slot_index in 0 ..< len(assigned) {
+				assigned[slot_index] = -1
+			}
+			variadic_operands := make([dynamic]int, context.temp_allocator)
+			named_variadic := false
+			valid := true
+
+			if variadic_index < 0 {
+				if vari_expand {
+					valid = false
+				} else if !resolve_all_possibilities && len(positional_indices) > len(slots) {
+					valid = false
+				} else {
+					count := min(len(positional_indices), len(slots))
+					for j in 0 ..< count {
+						assigned[j] = positional_indices[j]
 					}
-					if i >= len(call_args) {
-						i += 1
-						continue
-					}
+				}
+			} else {
+				fixed_count := min(len(positional_indices), variadic_index)
+				for j in 0 ..< fixed_count {
+					assigned[j] = positional_indices[j]
+				}
+				for j in fixed_count ..< len(positional_indices) {
+					append(&variadic_operands, positional_indices[j])
+				}
+			}
 
-					call_arg := call_args[i]
-					i += 1
-
-					ast_context.use_locals = true
-
-					arg_symbol: Symbol
-					ok: bool
-
+			if valid {
+				for arg_index in named_indices {
+					call_arg := call_args[arg_index]
 					if call_arg.bad_expr {
 						continue
 					}
-
-					if call_arg.is_poly_type {
-						continue
+					slot_index, found := proc_param_slot_index_by_name(slots, call_arg.name)
+					if !found {
+						valid = false
+						break
 					}
-
-					if !call_arg.has_symbol && call_arg.implicit_selector == nil && !call_arg.is_nil {
-						continue
+					if assigned[slot_index] != -1 {
+						valid = false
+						break
 					}
-
-					proc_arg := proc_arg
-
-					if call_arg.named {
-						proc_arg = get_proc_arg_type_from_name(procedure, call_arg.name) or_continue args
-					}
-
-					if proc_arg_is_value_poly(procedure, arg_index) && !call_arg.is_constant {
-						continue args
-					}
-
-					expected_expr, expected_is_variadic := proc_field_type_for_call(proc_arg)
-					if expected_is_variadic && ast_context.call != nil && ast_context.call.ellipsis.pos.line != 0 {
-						expected_expr = proc_arg.type
-					}
-					arg_symbol = resolve_call_arg_type_expression(ast_context, expected_expr) or_continue args
-
-					// TODO: check intrinsics for parapoly types?
-					if _, is_poly := arg_symbol.value.(SymbolPolyTypeValue); is_poly {
-						candidate.score += 1
-						continue
-					}
-
-					if call_arg.implicit_selector != nil {
-						if call_arg.implicit_selector.field.name == "_" {
-							continue
-						}
-						if value, ok := arg_symbol.value.(SymbolEnumValue); ok {
-							found: bool
-							for name in value.names {
-								if call_arg.implicit_selector.field.name == name {
-									found = true
-									break
-								}
-							}
-							if found {
-								continue
-							}
-						}
-						continue args
-					}
-
-					if call_arg.is_nil {
-						if is_valid_nil_symbol(arg_symbol) {
-							continue
-						} else {
-							continue args
-						}
-					}
-
-					if untyped, is_untyped := call_arg.symbol.value.(SymbolUntypedValue); is_untyped {
-						literal_score, compatible, handled := untyped_basic_match_score(untyped, arg_symbol)
-						if handled {
-							if !compatible {
-								continue args
-							}
-							candidate.score += literal_score
-							continue
-						}
-					}
-
-
-					if !is_symbol_same_typed(ast_context, call_arg.symbol, arg_symbol, proc_arg.flags) {
-						if _, actual_is_proc := call_arg.symbol.value.(SymbolProcedureValue); actual_is_proc {
-							if _, expected_is_proc := arg_symbol.value.(SymbolProcedureValue); expected_is_proc {
-								if proc_symbols_compatible(ast_context, call_arg.symbol, arg_symbol) {
-									continue
-								}
-							}
-						}
-						found := false
-						// Are we a union variant
-						if value, ok := arg_symbol.value.(SymbolUnionValue); ok {
-							for variant in value.types {
-								if symbol, ok := resolve_type_expression(ast_context, variant); ok {
-									if is_symbol_same_typed(ast_context, call_arg.symbol, symbol, proc_arg.flags) {
-										// matching union types are a low priority
-										candidate.score = 1000000
-										found = true
-										break
-									}
-								}
-							}
-						}
-
-						// Do we contain a using that matches
-						if value, ok := call_arg.symbol.value.(SymbolStructValue); ok {
-							using_score := 1000000
-							for k in value.usings {
-								symbol := resolve_type_expression(ast_context, value.types[k]) or_continue
-
-								// foo :: proc (bar: ^Bar)       — level 1 (arg_symbol)
-								// baz: struct {using bar: ^Bar} — level 1 (symbol)
-								// foo(&baz)                     — level 1 (call_arg.symbol)
-								if is_symbol_same_typed(ast_context, symbol, arg_symbol, proc_arg.flags) {
-									using_score = min(k, using_score)
-									found = true
-									continue
-								}
-
-								// foo :: proc (bar: ^Bar)      — level 1 (arg_symbol)
-								// baz: struct {using bar: Bar} — level 0 (symbol)
-								// foo(&baz)                    — level 1 (call_arg.symbol)
-								if call_arg.symbol.pointers != symbol.pointers {
-									symbol.pointers = call_arg.symbol.pointers
-									if is_symbol_same_typed(ast_context, symbol, arg_symbol, proc_arg.flags) {
-										using_score = min(k, using_score)
-										found = true
-									}
-								}
-							}
-							candidate.score = using_score
-						}
-
-						if !found {
-							// If still not found, resolve to the base type and see if it matches
-							bypass_distinct := expr_contains_poly(orig_arg)
-							resolved_call_arg := resolve_base_symbol(ast_context, call_arg.symbol, bypass_distinct)
-							resolved_expected_arg := resolve_base_symbol(ast_context, arg_symbol)
-							resolved_call_arg.pointers = call_arg.symbol.pointers
-							resolved_expected_arg.pointers = arg_symbol.pointers
-							if !is_symbol_same_typed(
-								ast_context,
-								resolved_call_arg,
-								resolved_expected_arg,
-								proc_arg.flags,
-							) {
-								continue args
-							}
-
-							candidate.score += 1
+					assigned[slot_index] = arg_index
+					if slots[slot_index].is_variadic {
+						named_variadic = true
+						if len(variadic_operands) > 0 {
+							valid = false
+							break
 						}
 					}
 				}
+			}
+
+			if valid && variadic_index >= 0 && !named_variadic && vari_expand {
+				if len(variadic_operands) != 1 {
+					valid = false
+				}
+			}
+
+			if !valid {
+				continue
+			}
+
+			defaulted_count := 0
+			variadic_supplied := false
+
+			for slot, slot_index in slots {
+				ast_context.use_locals = true
+				if slot.is_variadic {
+					if named_variadic {
+						arg_index := assigned[slot_index]
+						if arg_index < 0 || arg_index >= len(call_args) {
+							valid = false
+							break
+						}
+						variadic_supplied = true
+						if !match_call_arg_to_proc_param(
+							ast_context,
+							procedure,
+							slot,
+							call_args[arg_index],
+							slot.field.type,
+							&candidate,
+						) {
+							valid = false
+							break
+						}
+					} else if vari_expand {
+						if len(variadic_operands) == 1 {
+							variadic_supplied = true
+							if !match_call_arg_to_proc_param(
+								ast_context,
+								procedure,
+								slot,
+								call_args[variadic_operands[0]],
+								slot.field.type,
+								&candidate,
+							) {
+								valid = false
+								break
+							}
+						}
+					} else if len(variadic_operands) > 0 {
+						variadic_supplied = true
+						expected_expr, _ := proc_field_type_for_call(slot.field)
+						for arg_index in variadic_operands {
+							if !match_call_arg_to_proc_param(
+								ast_context,
+								procedure,
+								slot,
+								call_args[arg_index],
+								expected_expr,
+								&candidate,
+							) {
+								valid = false
+								break
+							}
+						}
+						if !valid {
+							break
+						}
+					}
+					continue
+				}
+
+				arg_index := assigned[slot_index]
+				if arg_index >= 0 {
+					expected_expr, _ := proc_field_type_for_call(slot.field)
+					if !match_call_arg_to_proc_param(
+						ast_context,
+						procedure,
+						slot,
+						call_args[arg_index],
+						expected_expr,
+						&candidate,
+					) {
+						valid = false
+						break
+					}
+				} else if slot.has_default {
+					defaulted_count += 1
+				} else {
+					// Keep the candidate as a best-effort fallback for incomplete calls
+					// (e.g. completion inside a named call argument), but rank any complete
+					// candidate ahead of it.
+					candidate.missing_required += 1
+					defaulted_count += 1
+				}
+			}
+
+			if !valid {
+				continue
+			}
+
+			variadic_empty := variadic_index >= 0 && !variadic_supplied
+			penalty_units := defaulted_count + (variadic_empty ? 1 : 0)
+			candidate.score += penalty_units * 100
+			if variadic_empty {
+				candidate.score += 1
 			}
 
 			// Keep polymorphic tie-breaks small
@@ -1452,7 +1797,27 @@ resolve_function_overload :: proc(ast_context: ^AstContext, group: ^ast.Proc_Gro
 		return {}, false
 	}
 
-	symbol, ok_canidate := get_candidate_symbol(candidates[:], resolve_all_possibilities)
+	selected_candidates := candidates[:]
+	if !resolve_all_possibilities {
+		has_complete := false
+		for candidate in candidates {
+			if candidate.missing_required == 0 {
+				has_complete = true
+				break
+			}
+		}
+		if has_complete {
+			filtered := make([dynamic]Candidate, context.temp_allocator)
+			for candidate in candidates {
+				if candidate.missing_required == 0 {
+					append(&filtered, candidate)
+				}
+			}
+			selected_candidates = filtered[:]
+		}
+	}
+
+	symbol, ok_canidate := get_candidate_symbol(selected_candidates, resolve_all_possibilities)
 	if call_expr != nil {
 		ast_context.call_expr_recursion_cache[cast(rawptr)call_expr] = SymbolResult {
 			symbol = symbol,

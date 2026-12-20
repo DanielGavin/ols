@@ -646,3 +646,291 @@ main :: proc() {
 
 	test.expect_definition_locations(t, &source, {overload_location(2, "proc_array")})
 }
+
+@(test)
+test_proc_group_named_arguments_reversed_with_defaults :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+proc_int :: proc(a: int, b := 0) -> int { return 1 }
+proc_string :: proc(a: string, b := 0) -> int { return 2 }
+group :: proc{proc_int, proc_string}
+
+main :: proc() {
+	grou{*}p(b = 1, a = "x")
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(2, "proc_string")})
+}
+
+@(test)
+test_proc_group_named_argument_skips_defaults :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+proc_short :: proc(a: int) -> int { return 1 }
+proc_with_b :: proc(a: int, b := 0) -> int { return 2 }
+proc_required_b :: proc(a: int, b: string) -> int { return 3 }
+group :: proc{proc_short, proc_with_b, proc_required_b}
+
+main :: proc() {
+	grou{*}p(a = 1)
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(1, "proc_short")})
+}
+
+@(test)
+test_proc_group_named_argument_prefers_complete_over_missing_required :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+proc_required :: proc(a: int, b: string) -> int { return 1 }
+proc_default :: proc(a: int, b: f32 = 0) -> int { return 2 }
+group :: proc{proc_required, proc_default}
+
+main :: proc() {
+	grou{*}p(a = 1)
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(2, "proc_default")})
+}
+
+@(test)
+test_proc_group_named_argument_call_value :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+get_int :: proc() -> int { return 1 }
+proc_int :: proc(x: int) -> int { return 1 }
+proc_string :: proc(x: string) -> int { return 2 }
+group :: proc{proc_int, proc_string}
+
+main :: proc() {
+	grou{*}p(x = get_int())
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(2, "proc_int")})
+}
+
+@(test)
+test_proc_group_multi_return_named_fields :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+pair_named :: proc() -> (a, b: int) { return 1, 2 }
+proc_ii :: proc(x, y: int) -> int { return 1 }
+proc_is :: proc(x: int, y: string) -> int { return 2 }
+group :: proc{proc_is, proc_ii}
+
+main :: proc() {
+	grou{*}p(pair_named())
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(2, "proc_ii")})
+}
+
+@(test)
+test_proc_group_multi_return_parenthesized :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+pair :: proc() -> (int, int) { return 1, 2 }
+proc_ii :: proc(x, y: int) -> int { return 1 }
+proc_is :: proc(x: int, y: string) -> int { return 2 }
+group :: proc{proc_is, proc_ii}
+
+main :: proc() {
+	grou{*}p((pair()))
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(2, "proc_ii")})
+}
+
+@(test)
+test_proc_group_multi_return_fewer_defaults :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+pair :: proc() -> (int, int) { return 1, 2 }
+proc_two :: proc(x, y: int) -> int { return 1 }
+proc_three :: proc(x, y: int, z := 0) -> int { return 2 }
+group :: proc{proc_three, proc_two}
+
+main :: proc() {
+	grou{*}p(pair())
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(2, "proc_two")})
+}
+
+@(test)
+test_proc_group_multi_return_with_named_argument :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+pair :: proc() -> (int, int) { return 1, 2 }
+proc_two :: proc(x, y: int) -> int { return 1 }
+proc_three :: proc(x, y: int, z := 0) -> int { return 2 }
+group :: proc{proc_two, proc_three}
+
+main :: proc() {
+	grou{*}p(pair(), z = 5)
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(3, "proc_three")})
+}
+
+@(test)
+test_proc_group_multi_return_into_variadic :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+pair :: proc() -> (int, int) { return 1, 2 }
+proc_variadic :: proc(x: int, rest: ..int) -> int { return 1 }
+proc_one :: proc(x: int) -> int { return 2 }
+group :: proc{proc_one, proc_variadic}
+
+main :: proc() {
+	grou{*}p(pair())
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(2, "proc_variadic")})
+}
+
+@(test)
+test_proc_group_or_return_multi_return :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+pair3 :: proc() -> (a, b: int, ok: bool) { return 1, 2, true }
+proc_ii :: proc(x, y: int) -> int { return 1 }
+proc_is :: proc(x: int, y: string) -> int { return 2 }
+group :: proc{proc_is, proc_ii}
+
+run :: proc() -> (r: int, ok: bool) {
+	_ = grou{*}p(pair3() or_return)
+	return 0, true
+}
+
+main :: proc() {
+	_, _ = run()
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(2, "proc_ii")})
+}
+
+@(test)
+test_proc_group_variadic_checks_all_arguments :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+proc_int :: proc(x: int, rest: ..int) -> int { return 1 }
+proc_i64 :: proc(x: int, rest: ..i64) -> int { return 2 }
+group :: proc{proc_int, proc_i64}
+
+main :: proc() {
+	v: i64 = 2
+	grou{*}p(1, 1, v)
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(2, "proc_i64")})
+}
+
+@(test)
+test_proc_group_named_variadic_argument :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+proc_int :: proc(rest: ..int) -> int { return 1 }
+proc_string :: proc(rest: ..string) -> int { return 2 }
+group :: proc{proc_int, proc_string}
+
+main :: proc() {
+	xs := []int{1, 2}
+	grou{*}p(rest = xs)
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(1, "proc_int")})
+}
+
+@(test)
+test_proc_group_variadic_spread_argument :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+proc_int :: proc(x: int, rest: ..int) -> int { return 1 }
+proc_f32 :: proc(x: int, rest: ..f32) -> int { return 2 }
+group :: proc{proc_f32, proc_int}
+
+main :: proc() {
+	xs := []int{2, 3}
+	grou{*}p(1, ..xs)
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(1, "proc_int")})
+}
+
+@(test)
+test_proc_group_multi_return_named_variadic_combination :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+pair :: proc() -> (int, int) { return 1, 2 }
+proc_mix :: proc(a: int, b := 0, rest: ..int) -> int { return 1 }
+proc_alt :: proc(a: int, b := 0, rest: ..string) -> int { return 2 }
+group :: proc{proc_alt, proc_mix}
+
+main :: proc() {
+	xs := []int{3, 4}
+	grou{*}p(pair(), rest = xs)
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(2, "proc_mix")})
+}
+
+@(test)
+test_proc_group_named_argument_after_skipped_default :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+proc_int :: proc(a := 0, b: int) -> int { return 1 }
+proc_string :: proc(a := 0, b: string) -> int { return 2 }
+group :: proc{proc_string, proc_int}
+
+main :: proc() {
+	grou{*}p(b = 5)
+}
+`,
+		config = {enable_overload_resolution = true},
+	}
+
+	test.expect_definition_locations(t, &source, {overload_location(1, "proc_int")})
+}
