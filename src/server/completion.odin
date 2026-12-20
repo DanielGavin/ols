@@ -141,7 +141,7 @@ get_completion_list :: proc(
 		   ok && assign.rhs != nil && len(assign.rhs) == 1 {
 			ast_context.use_locals = true
 
-			if symbol, ok := resolve_type_expression(&ast_context, assign.rhs[0]); ok {
+			if symbol, ok := resolve_value_type_expression(&ast_context, assign.rhs[0]); ok {
 				if union_value, ok := symbol.value.(SymbolUnionValue); ok {
 					completion_type = .Switch_Type
 				}

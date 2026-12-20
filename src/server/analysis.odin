@@ -2063,7 +2063,14 @@ internal_resolve_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Ex
 		}
 		return ok
 	case ^ast.Or_Else_Expr:
-		ok := internal_resolve_type_expression(ast_context, v.x, out)
+		ok = internal_resolve_type_expression(ast_context, v.x, out)
+		if call, is_call := v.x.derived.(^ast.Call_Expr); is_call && ok {
+			return_types := get_proc_return_types(ast_context, out^, call, true)
+			if len(return_types) == 2 {
+				out^, ok = resolve_value_type_expression(ast_context, return_types[0])
+				out.type = .Variable
+			}
+		}
 		return ok
 	case ^ast.Or_Return_Expr:
 		ok = internal_resolve_type_expression(ast_context, v.expr, out)
@@ -3496,11 +3503,11 @@ resolve_implicit_selector :: proc(
 		if position_in_node(position_context.binary, position_context.position) {
 			// We resolve whichever is not the implicit_selector
 			if implicit, ok := position_context.binary.left.derived.(^ast.Implicit_Selector_Expr); ok {
-				if result, ok := resolve_type_expression(ast_context, position_context.binary.right); ok {
+				if result, ok := resolve_value_type_expression(ast_context, position_context.binary.right); ok {
 					return result, true
 				}
 			}
-			if result, ok := resolve_type_expression(ast_context, position_context.binary.left); ok {
+			if result, ok := resolve_value_type_expression(ast_context, position_context.binary.left); ok {
 				return result, true
 			}
 		}
@@ -4261,11 +4268,12 @@ resolve_first_symbol_from_binary_expression :: proc(
 			if s, ok := resolve_type_identifier(ast_context, ident^); ok {
 				return s, ok
 			}
-		} else if _, ok := binary.left.derived.(^ast.Binary_Expr); ok {
-			if s, ok := resolve_first_symbol_from_binary_expression(ast_context, cast(^ast.Binary_Expr)binary.left);
-			   ok {
+		} else if expr, ok := binary.left.derived.(^ast.Binary_Expr); ok {
+			if s, ok := resolve_first_symbol_from_binary_expression(ast_context, expr); ok {
 				return s, ok
 			}
+		} else if s, ok := resolve_value_type_expression(ast_context, binary.left); ok {
+			return s, ok
 		}
 	}
 
@@ -4274,11 +4282,12 @@ resolve_first_symbol_from_binary_expression :: proc(
 			if s, ok := resolve_type_identifier(ast_context, ident^); ok {
 				return s, ok
 			}
-		} else if _, ok := binary.right.derived.(^ast.Binary_Expr); ok {
-			if s, ok := resolve_first_symbol_from_binary_expression(ast_context, cast(^ast.Binary_Expr)binary.right);
-			   ok {
+		} else if expr, ok := binary.right.derived.(^ast.Binary_Expr); ok {
+			if s, ok := resolve_first_symbol_from_binary_expression(ast_context, expr); ok {
 				return s, ok
 			}
+		} else if s, ok := resolve_value_type_expression(ast_context, binary.right); ok {
+			return s, ok
 		}
 	}
 
@@ -5121,7 +5130,7 @@ unwrap_enum :: proc(ast_context: ^AstContext, node: ^ast.Expr) -> (SymbolEnumVal
 		return {}, false, false
 	}
 
-	if enum_symbol, ok := resolve_type_expression(ast_context, node); ok {
+	if enum_symbol, ok := resolve_value_type_expression(ast_context, node); ok {
 		#partial switch value in enum_symbol.value {
 		case SymbolEnumValue:
 			return value, false, true
@@ -5183,7 +5192,7 @@ unwrap_super_enum :: proc(
 }
 
 unwrap_union :: proc(ast_context: ^AstContext, node: ^ast.Expr) -> (SymbolUnionValue, bool) {
-	if union_symbol, ok := resolve_type_expression(ast_context, node); ok {
+	if union_symbol, ok := resolve_value_type_expression(ast_context, node); ok {
 		if union_value, ok := union_symbol.value.(SymbolUnionValue); ok {
 			return union_value, true
 		}

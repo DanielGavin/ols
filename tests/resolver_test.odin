@@ -28,3 +28,100 @@ resolver_or_branch_expression_type :: proc(t: ^testing.T) {
 
 	test.expect_completion_labels(t, &source, ".", {"x"})
 }
+
+@(test)
+resolver_or_else_expression_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Inner :: struct {
+			beta: int,
+		}
+
+		get :: proc() -> (Inner, bool) {
+			return {}, true
+		}
+
+		main :: proc() {
+			_ = (get() or_else Inner{}).{*}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"beta"})
+}
+
+@(test)
+resolver_enum_implicit_completion_from_call_comparison :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Color :: enum {
+			Red,
+			Green,
+		}
+
+		get_color :: proc() -> Color {
+			return .Red
+		}
+
+		main :: proc() {
+			if get_color() == .{*} {
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"Red", "Green"})
+}
+
+@(test)
+resolver_bitset_implicit_completion_from_call_binary :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Flag :: enum {
+			A,
+			B,
+		}
+
+		Flags :: bit_set[Flag]
+
+		get_flags :: proc() -> Flags {
+			return {}
+		}
+
+		main :: proc() {
+			_ = get_flags() | {.{*}}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"A", "B"})
+}
+
+@(test)
+resolver_type_switch_completion_from_call_result :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Choice :: union {
+			int,
+			string,
+		}
+
+		get_choice :: proc() -> Choice {
+			return 1
+		}
+
+		main :: proc() {
+			switch v in get_choice() {
+			case int:
+			case str{*}
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, "", {"string"}, {"int"})
+}
