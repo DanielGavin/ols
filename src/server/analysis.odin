@@ -2093,6 +2093,20 @@ internal_resolve_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Ex
 		return internal_resolve_type_expression(ast_context, v.expr, out)
 	case ^ast.Helper_Type:
 		return internal_resolve_type_expression(ast_context, v.type, out)
+	case ^ast.Or_Branch_Expr:
+		ok = internal_resolve_type_expression(ast_context, v.expr, out)
+		if call, is_call := v.expr.derived.(^ast.Call_Expr); is_call && ok {
+			return_types := get_proc_return_types(ast_context, out^, call, true)
+			if len(return_types) == 2 {
+				out^, ok = resolve_value_type_expression(ast_context, return_types[0])
+				out.type = .Variable
+			}
+		}
+		return ok
+	case ^ast.Bad_Expr, ^ast.Implicit_Selector_Expr:
+		// Incomplete expressions and unresolved implicit selectors do not have a
+		// type on their own; the caller supplies the expected type.
+		return false
 	case ^ast.Ellipsis:
 		out.range = common.get_token_range(v.node, ast_context.file.src)
 		out.type = .Type
