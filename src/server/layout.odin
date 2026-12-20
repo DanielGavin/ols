@@ -19,7 +19,6 @@ Field_Layout :: struct {
 }
 
 LAYOUT_MAX_DEPTH :: 32
-LAYOUT_MAX_SIMD_ALIGN :: 16
 
 @(private = "file")
 align_forward :: proc(x, align: i64) -> i64 {
@@ -30,9 +29,27 @@ align_forward :: proc(x, align: i64) -> i64 {
 }
 
 @(private = "file")
+next_pow2_i64 :: proc(x: i64) -> i64 {
+	if x <= 0 {
+		return 0
+	}
+	if x > (1 << 62) {
+		return 1 << 62
+	}
+	n := x - 1
+	n |= n >> 1
+	n |= n >> 2
+	n |= n >> 4
+	n |= n >> 8
+	n |= n >> 16
+	n |= n >> 32
+	return n + 1
+}
+
+@(private = "file")
 target_pointer_size :: proc() -> i64 {
 	switch common.config.profile.arch {
-	case "i386", "arm32", "wasm32", "wasm64p32", "riscv32":
+	case "i386", "arm32", "wasm32", "wasm64p32":
 		return 4
 	}
 	return 8
@@ -41,15 +58,48 @@ target_pointer_size :: proc() -> i64 {
 @(private = "file")
 target_int_size :: proc() -> i64 {
 	switch common.config.profile.arch {
-	case "i386", "arm32", "wasm32", "riscv32":
+	case "i386", "arm32", "wasm32":
 		return 4
 	}
 	return 8
 }
 
+// Matches `build_context.max_align` for the target metrics table.
 @(private = "file")
 target_max_align :: proc() -> i64 {
-	return 2 * target_int_size()
+	switch common.config.profile.arch {
+	case "arm32":
+		return 8
+	}
+	return 16
+}
+
+// Matches `type_target_max_align`: the i386 System V psABI caps every scalar at 4.
+@(private = "file")
+target_type_max_align :: proc() -> i64 {
+	align := target_max_align()
+	if common.config.profile.arch == "i386" && common.config.profile.os != "windows" {
+		align = min(align, 4)
+	}
+	return align
+}
+
+@(private = "file")
+target_max_simd_align :: proc() -> i64 {
+	switch common.config.profile.arch {
+	case "arm32":
+		return 8
+	case "arm64":
+		return 16
+	case "amd64":
+		if common.config.profile.os == "darwin" {
+			return 16
+		}
+		return 512
+	case "i386", "wasm32", "wasm64p32", "riscv64":
+		return 512
+	}
+	return 512
 }
 
 @(private = "file")
@@ -62,6 +112,7 @@ allocator_layout :: proc() -> Type_Layout {
 basic_type_layout :: proc(name: string) -> (Type_Layout, bool) {
 	ptr := target_pointer_size()
 	word := target_int_size()
+	max_align := target_type_max_align()
 	switch name {
 	case "bool", "b8", "i8", "u8", "byte":
 		return {1, 1}, true
@@ -72,27 +123,27 @@ basic_type_layout :: proc(name: string) -> (Type_Layout, bool) {
 	case "b64", "i64", "u64", "i64le", "i64be", "u64le", "u64be", "f64", "f64le", "f64be", "typeid":
 		return {8, 8}, true
 	case "i128", "u128", "i128le", "i128be", "u128le", "u128be":
-		return {16, min(16, target_max_align())}, true
+		return {16, min(16, max_align)}, true
 	case "int", "uint":
 		return {word, word}, true
 	case "uintptr", "rawptr", "cstring", "cstring16":
 		return {ptr, ptr}, true
 	case "string", "string16":
-		return {align_forward(ptr + word, max(ptr, word)), max(ptr, word)}, true
+		return {2 * word, word}, true
 	case "any":
-		return {align_forward(ptr, 8) + 8, max(ptr, 8)}, true
-	case "complex32":
-		return {4, 2}, true
-	case "complex64":
-		return {8, 4}, true
-	case "complex128":
 		return {16, 8}, true
+	case "complex32":
+		return {4, min(4 / 2, max_align)}, true
+	case "complex64":
+		return {8, min(8 / 2, max_align)}, true
+	case "complex128":
+		return {16, min(16 / 2, max_align)}, true
 	case "quaternion64":
-		return {8, 2}, true
+		return {8, min(8 / 4, max_align)}, true
 	case "quaternion128":
-		return {16, 4}, true
+		return {16, min(16 / 4, max_align)}, true
 	case "quaternion256":
-		return {32, 8}, true
+		return {32, min(32 / 4, max_align)}, true
 	}
 	return {}, false
 }
@@ -280,12 +331,16 @@ bit_set_layout :: proc(ast_context: ^AstContext, v: SymbolBitSetValue, depth: in
 	case bits <= 128:
 		return {16, 16}, true
 	}
-	return {}, false
+	// Mirrors the compiler: out-of-range bit sets are capped to 8 bytes.
+	return {8, 8}, true
 }
 
 @(private = "file")
 is_pointer_like_symbol :: proc(symbol: Symbol) -> bool {
 	if symbol.pointers > 0 {
+		if .SoaPointer in symbol.flags {
+			return false
+		}
 		return true
 	}
 	#partial switch v in symbol.value {
@@ -300,6 +355,101 @@ is_pointer_like_symbol :: proc(symbol: Symbol) -> bool {
 		}
 	}
 	return false
+}
+
+@(private = "file")
+soa_stagger_column :: proc(offsets: []i64, index: int, offset, align, size: i64) -> i64 {
+	PERIOD :: 4096
+	SLOT :: 128
+
+	if index >= PERIOD / SLOT {
+		return offset
+	}
+	step := max(align, i64(SLOT))
+	limit := min(size, i64(PERIOD))
+	start := offset
+	curr := offset
+	for i := 0; i < index; i += 1 {
+		apart := curr - offsets[i]
+		residue := apart % PERIOD
+		if apart >= PERIOD - SLOT && (residue < SLOT || residue > PERIOD - SLOT) {
+			curr = align_forward(curr + 1, step)
+			if curr - start > limit {
+				return start
+			}
+			i = -1
+		}
+	}
+	return curr
+}
+
+// Mirrors `type_set_offsets_of` and the struct/union parts of `type_size_of_internal`
+// and `type_align_of_internal` in the compiler.
+@(private = "file")
+compute_record_layout :: proc(
+	fields: []Type_Layout,
+	is_packed, is_raw_union: bool,
+	min_field_align, max_field_align: i64,
+	custom_align: i64,
+	soa_column_count: int,
+	offsets: []i64,
+) -> Type_Layout {
+	raw_align: i64 = 1
+	for f in fields {
+		raw_align = max(raw_align, f.align)
+	}
+
+	align := raw_align
+	if custom_align > 0 {
+		align = max(custom_align, 1)
+	} else if is_packed {
+		align = 1
+	} else {
+		if min_field_align > 0 {
+			align = max(align, min_field_align)
+		}
+		if max_field_align > 0 {
+			align = min(align, max_field_align)
+		}
+	}
+
+	if is_raw_union {
+		max_size: i64 = 0
+		for f in fields {
+			max_size = max(max_size, f.size)
+		}
+		for i in 0 ..< len(fields) {
+			offsets[i] = 0
+		}
+		return {align_forward(max_size, align), align}
+	}
+
+	if len(fields) == 0 {
+		return {0, align}
+	}
+
+	min_eff := max(min_field_align, 1)
+	curr: i64 = 0
+	for f, i in fields {
+		if is_packed {
+			offsets[i] = curr
+			curr += f.size
+		} else {
+			field_align := max(f.align, min_eff)
+			if max_field_align > 0 {
+				field_align = min(field_align, max_field_align)
+			}
+			curr = align_forward(curr, field_align)
+			if i < soa_column_count {
+				curr = soa_stagger_column(offsets, i, curr, field_align, f.size)
+			}
+			offsets[i] = curr
+			curr += f.size
+		}
+	}
+
+	size := offsets[len(fields) - 1] + fields[len(fields) - 1].size
+	return {align_forward(size, align), align}
 }
 
 @(private = "file")
@@ -359,84 +509,190 @@ struct_layout :: proc(
 	is_packed := .Is_Packed in v.tags
 	is_raw_union := .Is_Raw_Union in v.tags
 
-	min_field_align, max_field_align: i64 = 0, 0
+	min_field_align, max_field_align, custom_align: i64 = 0, 0, 0
 	if v.min_field_align != nil {
 		min_field_align = eval_const_int(ast_context, v.min_field_align, depth + 1) or_return
 	}
 	if v.max_field_align != nil {
 		max_field_align = eval_const_int(ast_context, v.max_field_align, depth + 1) or_return
 	}
+	if v.align != nil {
+		custom_align = eval_const_int(ast_context, v.align, depth + 1) or_return
+	}
 
-	offset, size, align: i64 = 0, 0, 1
+	field_names := make([dynamic]string, context.temp_allocator)
+	field_layouts := make([dynamic]Type_Layout, context.temp_allocator)
 	for name, i in v.names {
 		if i < len(v.from_usings) && v.from_usings[i] != -1 {
 			continue
 		}
+		append(&field_names, name)
+		append(&field_layouts, type_expr_layout(ast_context, v.types[i], depth + 1) or_return)
+	}
 
-		field := type_expr_layout(ast_context, v.types[i], depth + 1) or_return
-		field_align := field.align
-		if is_packed {
-			field_align = 1
-		} else {
-			if min_field_align > 0 {
-				field_align = max(field_align, min_field_align)
-			}
-			if max_field_align > 0 {
-				field_align = min(field_align, max_field_align)
-			}
-		}
+	offsets := make([]i64, len(field_layouts), context.temp_allocator)
+	layout := compute_record_layout(
+		field_layouts[:],
+		is_packed,
+		is_raw_union,
+		min_field_align,
+		max_field_align,
+		custom_align,
+		0,
+		offsets,
+	)
 
-		field_offset: i64 = 0
-		if is_raw_union {
-			size = max(size, field.size)
-		} else {
-			offset = align_forward(offset, field_align)
-			field_offset = offset
-			offset += field.size
-			size = offset
-		}
-		align = max(align, field_align)
-
-		if fields != nil {
-			append(fields, Field_Layout{name = name, offset = field_offset, layout = field})
+	if fields != nil {
+		for i in 0 ..< len(field_layouts) {
+			append(
+				fields,
+				Field_Layout {
+					name = field_names[i],
+					offset = offsets[i],
+					layout = field_layouts[i],
+				},
+			)
 		}
 	}
 
-	if v.align != nil {
-		align = eval_const_int(ast_context, v.align, depth + 1) or_return
-	}
-	return {align_forward(size, align), align}, true
+	return layout, true
 }
 
 @(private = "file")
-soa_element_fields :: proc(
+Soa_Array_Kind :: enum {
+	Fixed,
+	Slice,
+	Dynamic,
+	Fixed_Capacity_Dynamic,
+}
+
+@(private = "file")
+fixed_array_layout :: proc(elem: Type_Layout, count: i64) -> Type_Layout {
+	if count <= 0 {
+		return {0, elem.align}
+	}
+	alignment := align_forward(elem.size, elem.align)
+	return {alignment * (count - 1) + elem.size, elem.align}
+}
+
+@(private = "file")
+soa_array_layout :: proc(columns: []Type_Layout, kind: Soa_Array_Kind, count: i64) -> Type_Layout {
+	ptr := target_pointer_size()
+	word := target_int_size()
+
+	inline := kind == .Fixed || kind == .Fixed_Capacity_Dynamic
+	fields := make([dynamic]Type_Layout, 0, len(columns) + 3, context.temp_allocator)
+	for column in columns {
+		if inline {
+			append(&fields, fixed_array_layout(column, count))
+		} else {
+			append(&fields, Type_Layout{ptr, ptr})
+		}
+	}
+
+	if kind != .Fixed {
+		append(&fields, Type_Layout{word, word}) // __$len
+	}
+	if kind == .Dynamic {
+		append(&fields, Type_Layout{word, word}) // __$cap
+		append(&fields, allocator_layout())
+	}
+
+	soa_column_count := inline ? len(columns) : 0
+	offsets := make([]i64, len(fields), context.temp_allocator)
+	return compute_record_layout(fields[:], false, false, 0, 0, 0, soa_column_count, offsets)
+}
+
+@(private = "file")
+soa_split_columns :: proc(
+	ast_context: ^AstContext,
+	type_expr: ^ast.Expr,
+	flags: ast.Field_Flags,
+	columns: ^[dynamic]Type_Layout,
+	depth: int,
+) -> (ok: bool) {
+	if type_expr == nil || depth > LAYOUT_MAX_DEPTH {
+		return false
+	}
+	symbol := resolve_type_expression(ast_context, type_expr) or_return
+
+	if .Soa_Split in flags {
+		#partial switch v in symbol.value {
+		case SymbolStructValue:
+			if .Is_Raw_Union not_in v.tags {
+				for _, i in v.names {
+					if i < len(v.from_usings) && v.from_usings[i] != -1 {
+						continue
+					}
+					field_flags: ast.Field_Flags = {}
+					if i < len(v.field_flags) {
+						field_flags = v.field_flags[i]
+					}
+					soa_split_columns(ast_context, v.types[i], field_flags, columns, depth + 1) or_return
+				}
+				return true
+			}
+		case SymbolFixedArrayValue:
+			if .Soa not_in symbol.flags && .Simd not_in symbol.flags {
+				n := array_count(ast_context, v.len, depth + 1) or_return
+				if n <= 4 {
+					element := type_expr_layout(ast_context, v.expr, depth + 1) or_return
+					for _ in 0 ..< n {
+						append(columns, element)
+					}
+					return true
+				}
+			}
+		}
+	}
+
+	append(columns, type_expr_layout(ast_context, type_expr, depth + 1) or_return)
+	return true
+}
+
+@(private = "file")
+soa_element_columns :: proc(
 	ast_context: ^AstContext,
 	elem: ^ast.Expr,
 	depth: int,
 ) -> (
-	layouts: [dynamic]Type_Layout,
+	columns: [dynamic]Type_Layout,
 	ok: bool,
 ) {
-	layouts = make([dynamic]Type_Layout, context.temp_allocator)
+	columns = make([dynamic]Type_Layout, context.temp_allocator)
+	if elem == nil || depth > LAYOUT_MAX_DEPTH {
+		return columns, false
+	}
 	symbol := resolve_type_expression(ast_context, elem) or_return
+
 	#partial switch v in symbol.value {
 	case SymbolStructValue:
 		for _, i in v.names {
 			if i < len(v.from_usings) && v.from_usings[i] != -1 {
 				continue
 			}
-			append(&layouts, type_expr_layout(ast_context, v.types[i], depth + 1) or_return)
+			flags: ast.Field_Flags = {}
+			if i < len(v.field_flags) {
+				flags = v.field_flags[i]
+			}
+			soa_split_columns(ast_context, v.types[i], flags, &columns, depth + 1) or_return
 		}
-		return layouts, true
+		return columns, true
 	case SymbolFixedArrayValue:
-		n := array_count(ast_context, v.len, depth + 1) or_return
-		l := type_expr_layout(ast_context, v.expr, depth + 1) or_return
-		for _ in 0 ..< n {
-			append(&layouts, l)
+		if .Soa in symbol.flags || .Simd in symbol.flags {
+			return columns, false
 		}
-		return layouts, true
+		n := array_count(ast_context, v.len, depth + 1) or_return
+		if n > 4 {
+			return columns, false
+		}
+		element := type_expr_layout(ast_context, v.expr, depth + 1) or_return
+		for _ in 0 ..< n {
+			append(&columns, element)
+		}
+		return columns, true
 	}
-	return layouts, false
+	return columns, false
 }
 
 type_expr_layout :: proc(ast_context: ^AstContext, expr: ^ast.Expr, depth := 0) -> (result: Type_Layout, ok: bool) {
@@ -457,7 +713,7 @@ symbol_layout :: proc(ast_context: ^AstContext, symbol: Symbol, depth := 0) -> (
 
 	if symbol.pointers > 0 {
 		if .SoaPointer in symbol.flags {
-			return {align_forward(ptr + word, max(ptr, word)), max(ptr, word)}, true
+			return {2 * word, word}, true
 		}
 		return {ptr, ptr}, true
 	}
@@ -484,24 +740,26 @@ symbol_layout :: proc(ast_context: ^AstContext, symbol: Symbol, depth := 0) -> (
 	case SymbolFixedArrayValue:
 		n := array_count(ast_context, v.len, depth + 1) or_return
 		if .Soa in symbol.flags {
-			fields := soa_element_fields(ast_context, v.expr, depth + 1) or_return
-			size, align: i64 = 0, 1
-			for f in fields {
-				size = align_forward(size, f.align) + f.size * n
-				align = max(align, f.align)
+			if columns, columns_ok := soa_element_columns(ast_context, v.expr, depth + 1); columns_ok {
+				return soa_array_layout(columns[:], .Fixed, n), true
 			}
-			return {align_forward(size, align), align}, true
 		}
 		elem := type_expr_layout(ast_context, v.expr, depth + 1) or_return
 		if .Simd in symbol.flags {
 			size := elem.size * n
-			return {size, min(size, LAYOUT_MAX_SIMD_ALIGN)}, true
+			align := min(max(next_pow2_i64(size), 1), target_max_simd_align())
+			return {size, align}, true
 		}
-		return {elem.size * n, elem.align}, true
+		return fixed_array_layout(elem, n), true
 	case SymbolDynamicArrayValue:
 		if .Soa in symbol.flags {
-			fields := soa_element_fields(ast_context, v.expr, depth + 1) or_return
-			return {i64(len(fields)) * ptr + 2 * word + allocator_layout().size, max(ptr, word)}, true
+			if columns, columns_ok := soa_element_columns(ast_context, v.expr, depth + 1); columns_ok {
+				if v.cap != nil {
+					n := eval_const_int(ast_context, v.cap, depth + 1) or_return
+					return soa_array_layout(columns[:], .Fixed_Capacity_Dynamic, n), true
+				}
+				return soa_array_layout(columns[:], .Dynamic, 0), true
+			}
 		}
 		if v.cap != nil {
 			n := eval_const_int(ast_context, v.cap, depth + 1) or_return
@@ -509,22 +767,29 @@ symbol_layout :: proc(ast_context: ^AstContext, symbol: Symbol, depth := 0) -> (
 			align := max(elem.align, word)
 			return {align_forward(align_forward(elem.size * n, word) + word, align), align}, true
 		}
-		return {ptr + 2 * word + allocator_layout().size, max(ptr, word)}, true
+		return {3 * word + 2 * ptr, word}, true
 	case SymbolSliceValue:
 		if .Soa in symbol.flags {
-			fields := soa_element_fields(ast_context, v.expr, depth + 1) or_return
-			return {i64(len(fields)) * ptr + word, max(ptr, word)}, true
+			if columns, columns_ok := soa_element_columns(ast_context, v.expr, depth + 1); columns_ok {
+				return soa_array_layout(columns[:], .Slice, 0), true
+			}
 		}
-		return {align_forward(ptr + word, max(ptr, word)), max(ptr, word)}, true
+		return {2 * word, word}, true
 	case SymbolMultiPointerValue:
 		return {ptr, ptr}, true
 	case SymbolMapValue:
-		return {2 * ptr + allocator_layout().size, ptr}, true
+		return {4 * ptr, ptr}, true
 	case SymbolMatrixValue:
 		rows := eval_const_int(ast_context, v.x, depth + 1) or_return
 		cols := eval_const_int(ast_context, v.y, depth + 1) or_return
 		elem := type_expr_layout(ast_context, v.expr, depth + 1) or_return
-		return {rows * cols * elem.size, elem.align}, true
+		stride: i64 = 0
+		if rows != 0 {
+			stride = elem.size * rows
+		}
+		size := stride * cols
+		align := min(max(stride & -stride, elem.align), min(16, target_max_simd_align()))
+		return {size, align}, true
 	case SymbolProcedureValue:
 		return {ptr, ptr}, true
 	case SymbolPackageValue,

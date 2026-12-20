@@ -203,6 +203,7 @@ collect_struct_fields :: proc(
 		for n in field.names {
 			if ident, ok := n.derived.(^ast.Ident); ok {
 				append(&b.names, get_index_unique_string(collection, ident.name))
+				append(&b.field_flags, field.flags)
 
 				cloned := clone_type(field.type, collection.allocator, &collection.unique_strings)
 				replace_package_alias(cloned, package_map, collection)
