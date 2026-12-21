@@ -579,25 +579,36 @@ expand_usings :: proc(ast_context: ^AstContext, b: ^SymbolStructValueBuilder) {
 		u := pop_front(&b.unexpanded_usings)
 
 		field_expr := b.types[u]
-		pkg := get_package_from_node(field_expr.expr_base)
-		set_ast_package_set_scoped(ast_context, pkg)
-
-
 		if field_expr == nil {
 			continue
 		}
 
+		pkg := get_package_from_node(field_expr.expr_base)
+		set_ast_package_set_scoped(ast_context, pkg)
+
 		append(&b.usings, u)
 
-		derived := field_expr.derived
-		if param, ok := derived.(^ast.Paren_Expr); ok {
-			derived = param.expr.derived
+		type_expr := field_expr
+		for type_expr != nil {
+			if param, ok := type_expr.derived.(^ast.Paren_Expr); ok {
+				type_expr = param.expr
+				continue
+			}
+			if ptr, ok := type_expr.derived.(^ast.Pointer_Type); ok {
+				type_expr = ptr.elem
+				continue
+			}
+			if helper, ok := type_expr.derived.(^ast.Helper_Type); ok {
+				type_expr = helper.type
+				continue
+			}
+			break
+		}
+		if type_expr == nil {
+			continue
 		}
 
-		if ptr, ok := derived.(^ast.Pointer_Type); ok {
-			(ptr.elem != nil) or_continue
-			derived = ptr.elem.derived
-		}
+		derived := type_expr.derived
 
 		#partial switch n in derived {
 		case ^ast.Ident:
@@ -624,7 +635,7 @@ expand_usings :: proc(ast_context: ^AstContext, b: ^SymbolStructValueBuilder) {
 		case ^ast.Struct_Type:
 			write_struct_type(ast_context, b, n, {}, u)
 		case ^ast.Bit_Field_Type:
-			if symbol, ok := resolve_type_expression(ast_context, field_expr); ok {
+			if symbol, ok := resolve_type_expression(ast_context, type_expr); ok {
 				if v, ok := symbol.value.(SymbolBitFieldValue); ok {
 					write_symbol_bitfield_value(ast_context, b, v, u)
 				}

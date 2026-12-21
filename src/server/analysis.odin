@@ -4592,7 +4592,7 @@ resolve_symbol_selector :: proc(
 			}
 		}
 	case SymbolPackageValue:
-		if pkg, ok := lookup(field, symbol.pkg, symbol.uri); ok {
+		if pkg, ok := lookup(field, symbol.pkg, ast_context.fullpath); ok {
 			symbol.range = pkg.range
 			symbol.uri = pkg.uri
 		} else {

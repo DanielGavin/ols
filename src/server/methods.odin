@@ -110,6 +110,9 @@ append_method_completion :: proc(
 			// For typed values, check if it's a builtin type
 			pkg  = symbol.pkg if !is_builtin_type_name(symbol.name) else "$builtin",
 		}
+		if method.pkg != "$builtin" && method.name != "" {
+			method = resolve_method_key_for_name(&indexer.index.collection, method.pkg, method.name)
+		}
 		collect_methods(
 			ast_context,
 			position_context,
@@ -163,6 +166,8 @@ collect_methods :: proc(
 	replace_range: common.Range,
 	results: ^[dynamic]CompletionResult,
 ) {
+	resolve_method_aliases(&indexer.index.collection)
+
 	for k, v in indexer.index.collection.packages {
 		symbols, ok := &v.methods[method]
 		if !ok {
@@ -170,7 +175,11 @@ collect_methods :: proc(
 		}
 
 		for &symbol in symbols {
-			if should_skip_private_symbol(symbol, ast_context.current_package, ast_context.uri) {
+			// A proc group may have been indexed after its members.
+			if symbol.name in v.proc_group_members {
+				continue
+			}
+			if should_skip_private_symbol(symbol, ast_context.document_package, ast_context.uri) {
 				continue
 			}
 			resolve_unresolved_symbol(ast_context, &symbol)

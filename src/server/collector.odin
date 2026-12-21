@@ -10,10 +10,12 @@ import "src:common"
 import "src:spall"
 
 SymbolCollection :: struct {
-	allocator:      mem.Allocator,
-	config:         ^common.Config,
-	packages:       map[string]SymbolPackage,
-	unique_strings: map[string]string, //store all our strings as unique strings and reference them to save memory.
+	allocator:                     mem.Allocator,
+	config:                        ^common.Config,
+	packages:                      map[string]SymbolPackage,
+	unique_strings:                map[string]string, //store all our strings as unique strings and reference them to save memory.
+	methods_need_alias_resolution: bool,
+	pending_fake_methods:          map[Method]struct{},
 }
 
 ObjcFunction :: struct {
@@ -73,6 +75,7 @@ make_symbol_collection :: proc(config: ^common.Config, allocator := context.allo
 		config = config,
 		packages = make(map[string]SymbolPackage, 16, allocator),
 		unique_strings = make(map[string]string, 16, allocator),
+		pending_fake_methods = make(map[Method]struct{}, 16, allocator),
 	}
 }
 
@@ -89,6 +92,7 @@ delete_symbol_collection :: proc(collection: SymbolCollection) {
 		delete(k, collection.allocator)
 	}
 	delete(collection.unique_strings)
+	delete(collection.pending_fake_methods)
 }
 
 delete_symbol_package :: proc (pkg: SymbolPackage, allocator := context.allocator) {
@@ -572,23 +576,12 @@ record_proc_group_members :: proc(collection: ^SymbolCollection, group: ^ast.Pro
 	pkg := get_or_create_package(collection, pkg_name)
 
 	for arg in group.args {
-		name := get_proc_group_member_name(arg) or_continue
-		pkg.proc_group_members[get_index_unique_string(collection, name)] = true
-	}
-}
-
-@(private = "file")
-get_proc_group_member_name :: proc(expr: ^ast.Expr) -> (name: string, ok: bool) {
-	#partial switch v in expr.derived {
-	case ^ast.Ident:
-		return v.name, true
-	case ^ast.Selector_Expr:
-		// For package.proc_name, we only care about the proc name
-		if field, is_ident := v.field.derived.(^ast.Ident); is_ident {
-			return field.name, true
+		// Qualified members belong to another package: their standalone proc is still
+		// visible in that package, so only hide local members.
+		if ident, ok := arg.derived.(^ast.Ident); ok {
+			pkg.proc_group_members[get_index_unique_string(collection, ident.name)] = true
 		}
 	}
-	return "", false
 }
 
 @(private = "file")
@@ -607,49 +600,111 @@ get_or_create_package :: proc(collection: ^SymbolCollection, pkg_name: string) -
 	return pkg
 }
 
+@(private = "file")
+add_pending_fake_method :: proc(collection: ^SymbolCollection, pkg, name: string) {
+	key := Method {
+		pkg  = get_index_unique_string(collection, pkg),
+		name = get_index_unique_string(collection, name),
+	}
+	collection.pending_fake_methods[key] = {}
+}
+
 /*
 	Collects a fake method from an alias if references a proc.
 */
-collect_alias_method :: proc(collection: ^SymbolCollection, symbol: Symbol, visited: ^map[^Symbol]struct {}) {
+collect_alias_method :: proc(
+	collection: ^SymbolCollection,
+	symbol: Symbol,
+	visited: ^map[^Symbol]struct {},
+) -> (complete: bool) {
+	return collect_alias_method_internal(collection, symbol, symbol, visited)
+}
 
-	pkg := &collection.packages[symbol.pkg]
-	value := symbol.value.(SymbolGenericValue)
+@(private = "file")
+collect_alias_method_internal :: proc(
+	collection: ^SymbolCollection,
+	symbol: Symbol,
+	origin: Symbol,
+	visited: ^map[^Symbol]struct {},
+) -> (
+	complete: bool,
+) {
+	pkg_map, pkg_ok := collection.packages[symbol.pkg]
+	if !pkg_ok {
+		add_pending_fake_method(collection, origin.pkg, origin.name)
+		return false
+	}
+
+	value, is_generic := symbol.value.(SymbolGenericValue)
+	if !is_generic || value.expr == nil {
+		return true
+	}
 
 	resolved: ^Symbol
+	lookup_failed := false
 	#partial switch v in value.expr.derived {
 	case ^ast.Ident:
-		resolved = (&pkg.symbols[v.name]) or_break
+		if _, ok := pkg_map.symbols[v.name]; ok {
+			resolved = &pkg_map.symbols[v.name]
+		} else {
+			lookup_failed = true
+		}
 	case ^ast.Selector_Expr:
-		pkg_ident := v.expr.derived.(^ast.Ident) or_break
-		field_ident := v.field.derived.(^ast.Ident) or_break
-		alias_pkg := (&collection.packages[pkg_ident.name]) or_break
-		resolved = (&alias_pkg.symbols[field_ident.name]) or_break
+		if v.expr == nil || v.field == nil {
+			return true
+		}
+		pkg_ident, pkg_ident_ok := v.expr.derived.(^ast.Ident)
+		field_ident, field_ident_ok := v.field.derived.(^ast.Ident)
+		if !pkg_ident_ok || !field_ident_ok {
+			return true
+		}
+		if alias_pkg, ok := collection.packages[pkg_ident.name]; ok {
+			if _, found := alias_pkg.symbols[field_ident.name]; found {
+				resolved = &alias_pkg.symbols[field_ident.name]
+			} else {
+				lookup_failed = true
+			}
+		} else {
+			lookup_failed = true
+		}
+	case:
+		return true
 	}
 
-	if resolved == nil do return
+	if resolved == nil {
+		if lookup_failed {
+			add_pending_fake_method(collection, origin.pkg, origin.name)
+			return false
+		}
+		return true
+	}
 
 	// symbols can point to each other in a cycle
-	if resolved in visited do return
+	if resolved in visited do return true
 	visited[resolved] = {}
 
-	alias_symbol := resolved^
-	alias_symbol.name = symbol.name
-	alias_symbol.pkg  = symbol.pkg
+	target := resolved^
+	alias_symbol := target
+	alias_symbol.name = origin.name
+	alias_symbol.pkg  = origin.pkg
 
-	#partial switch _ in resolved.value {
+	#partial switch _ in target.value {
 	case SymbolProcedureValue:
-		collect_method(collection, alias_symbol)
+		collect_method(collection, alias_symbol, target.pkg)
+		return true
 	case SymbolProcedureGroupValue:
-		collect_proc_group_method(collection, alias_symbol)
+		return collect_proc_group_method(collection, alias_symbol)
 	case SymbolGenericValue:
-		collect_alias_method(collection, alias_symbol, visited)
+		return collect_alias_method_internal(collection, target, origin, visited)
 	}
+
+	return true
 }
 
 /*
 	Collects a procedure as a fake method if it's not part of a proc group.
 */
-collect_method :: proc(collection: ^SymbolCollection, symbol: Symbol) {
+collect_method :: proc(collection: ^SymbolCollection, symbol: Symbol, first_arg_pkg := "") {
 	spall.trace(#procedure)
 
 	pkg := &collection.packages[symbol.pkg]
@@ -666,7 +721,8 @@ collect_method :: proc(collection: ^SymbolCollection, symbol: Symbol) {
 		return
 	}
 
-	method, method_ok := get_method_from_first_arg(collection, value.arg_types[0].type, symbol.pkg)
+	arg_pkg := first_arg_pkg if first_arg_pkg != "" else symbol.pkg
+	method, method_ok := get_method_from_first_arg(collection, value.arg_types[0].type, arg_pkg)
 	if !method_ok {
 		return
 	}
@@ -678,42 +734,44 @@ collect_method :: proc(collection: ^SymbolCollection, symbol: Symbol) {
 	The proc group is registered as a method for each distinct first-argument type
 	across all its members.
 */
-collect_proc_group_method :: proc(collection: ^SymbolCollection, symbol: Symbol) {
+collect_proc_group_method :: proc(collection: ^SymbolCollection, symbol: Symbol) -> (complete: bool) {
 	spall.trace(#procedure)
 
 	pkg := &collection.packages[symbol.pkg]
 
 	group_value, ok := symbol.value.(SymbolProcedureGroupValue)
 	if !ok {
-		return
+		return true
 	}
 
 	proc_group, is_proc_group := group_value.group.derived.(^ast.Proc_Group)
 	if !is_proc_group || len(proc_group.args) == 0 {
-		return
+		return true
 	}
 
 	// Track which method keys we've already registered to avoid duplicates
 	registered_methods := make(map[Method]bool, len(proc_group.args), context.temp_allocator)
 
+	complete = true
 	// Register the proc group as a method for each distinct first-argument type
 	for member_expr in proc_group.args {
-		member_name, name_ok := get_proc_group_member_name(member_expr)
-		if !name_ok {
-			continue
-		}
-
-		member_symbol, found := pkg.symbols[member_name]
-		if !found {
+		member_symbol, member_pkg, member_ok := get_proc_group_member_proc(
+			collection,
+			symbol.pkg,
+			member_expr,
+		)
+		if !member_ok {
+			complete = false
 			continue
 		}
 
 		member_proc, is_proc := member_symbol.value.(SymbolProcedureValue)
 		if !is_proc || len(member_proc.arg_types) == 0 {
+			complete = false
 			continue
 		}
 
-		method, method_ok := get_method_from_first_arg(collection, member_proc.arg_types[0].type, symbol.pkg)
+		method, method_ok := get_method_from_first_arg(collection, member_proc.arg_types[0].type, member_pkg)
 		if !method_ok {
 			continue
 		}
@@ -722,6 +780,218 @@ collect_proc_group_method :: proc(collection: ^SymbolCollection, symbol: Symbol)
 			registered_methods[method] = true
 			add_symbol_to_method(collection, pkg, method, symbol)
 		}
+	}
+
+	if !complete {
+		add_pending_fake_method(collection, symbol.pkg, symbol.name)
+	}
+
+	return complete
+}
+
+@(private = "file")
+get_proc_group_member_symbol :: proc(
+	collection: ^SymbolCollection,
+	pkg_name: string,
+	expr: ^ast.Expr,
+) -> (symbol: Symbol, ok: bool) {
+	if expr == nil {
+		return {}, false
+	}
+
+	#partial switch v in expr.derived {
+	case ^ast.Ident:
+		// Prefer the package recorded on the node: an aliased proc group keeps the
+		// member expression from its original package.
+		if v.pos.file != "" {
+			file_pkg := get_package_from_filepath(v.pos.file)
+			if pkg, pkg_ok := collection.packages[file_pkg]; pkg_ok {
+				if symbol, found := pkg.symbols[v.name]; found {
+					return symbol, true
+				}
+			}
+		}
+		if pkg, pkg_ok := collection.packages[pkg_name]; pkg_ok {
+			if symbol, found := pkg.symbols[v.name]; found {
+				return symbol, true
+			}
+		}
+	case ^ast.Selector_Expr:
+		if v.expr == nil || v.field == nil {
+			return {}, false
+		}
+		base, is_ident := v.expr.derived.(^ast.Ident)
+		if !is_ident {
+			return {}, false
+		}
+		if pkg, pkg_ok := collection.packages[base.name]; pkg_ok {
+			if symbol, found := pkg.symbols[v.field.name]; found {
+				return symbol, true
+			}
+		}
+	}
+
+	return {}, false
+}
+
+@(private = "file")
+get_proc_group_member_proc :: proc(
+	collection: ^SymbolCollection,
+	pkg_name: string,
+	expr: ^ast.Expr,
+) -> (
+	symbol: Symbol,
+	proc_pkg: string,
+	ok: bool,
+) {
+	current_expr := expr
+	current_pkg := pkg_name
+	visited: [16]Method
+
+	for depth in 0 ..< len(visited) {
+		member, found := get_proc_group_member_symbol(collection, current_pkg, current_expr)
+		if !found {
+			return {}, "", false
+		}
+
+		#partial switch value in member.value {
+		case SymbolProcedureValue:
+			return member, member.pkg, true
+		case SymbolGenericValue:
+			if value.expr == nil {
+				return {}, "", false
+			}
+
+			visit := Method{pkg = member.pkg, name = member.name}
+			for i in 0 ..< depth {
+				if visited[i] == visit {
+					return {}, "", false
+				}
+			}
+			visited[depth] = visit
+
+			current_expr = value.expr
+			current_pkg = member.pkg
+		case:
+			return {}, "", false
+		}
+	}
+
+	return {}, "", false
+}
+
+@(private = "file")
+unwrap_method_receiver_expr :: proc(expr: ^ast.Expr) -> ^ast.Expr {
+	current := expr
+	for current != nil {
+		#partial switch v in current.derived {
+		case ^ast.Pointer_Type:
+			current = v.elem
+		case ^ast.Paren_Expr:
+			current = v.expr
+		case ^ast.Helper_Type:
+			current = v.type
+		case ^ast.Poly_Type:
+			current = v.specialization
+		case ^ast.Call_Expr:
+			current = v.expr
+		case:
+			return current
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+resolve_method_key_from_name_internal :: proc(
+	collection: ^SymbolCollection,
+	pkg: string,
+	name: string,
+	visited: ^[32]Method,
+	depth: int,
+) -> (
+	method: Method,
+	ok: bool,
+) {
+	if is_builtin_type_name(name) {
+		return Method {
+			pkg  = "$builtin",
+			name = get_index_unique_string(collection, name),
+		}, true
+	}
+
+	pkg_map, pkg_ok := collection.packages[pkg]
+	if !pkg_ok {
+		return Method {
+			pkg  = get_index_unique_string(collection, pkg),
+			name = get_index_unique_string(collection, name),
+		}, true
+	}
+
+	symbol, found := pkg_map.symbols[name]
+	if !found {
+		return Method {
+			pkg  = get_index_unique_string(collection, pkg),
+			name = get_index_unique_string(collection, name),
+		}, true
+	}
+
+	if .Distinct not_in symbol.flags {
+		if generic, is_generic := symbol.value.(SymbolGenericValue); is_generic && generic.expr != nil {
+			visit := Method{pkg = symbol.pkg, name = symbol.name}
+			seen := false
+			for i in 0 ..< depth {
+				if visited[i] == visit {
+					seen = true
+					break
+				}
+			}
+
+			if !seen && depth < len(visited) {
+				visited[depth] = visit
+				if key, expr_ok := resolve_method_key_from_expr(collection, generic.expr, symbol.pkg, visited, depth + 1); expr_ok {
+					return key, true
+				}
+			}
+		}
+	}
+
+	return Method {
+		pkg  = get_index_unique_string(collection, symbol.pkg),
+		name = get_index_unique_string(collection, symbol.name),
+	}, true
+}
+
+@(private = "file")
+resolve_method_key_from_expr :: proc(
+	collection: ^SymbolCollection,
+	expr: ^ast.Expr,
+	default_pkg: string,
+	visited: ^[32]Method,
+	depth: int,
+) -> (
+	method: Method,
+	ok: bool,
+) {
+	unwrapped := unwrap_method_receiver_expr(expr)
+	if unwrapped == nil {
+		return {}, false
+	}
+
+	#partial switch v in unwrapped.derived {
+	case ^ast.Selector_Expr:
+		if v.expr == nil || v.field == nil {
+			return {}, false
+		}
+		base, is_ident := v.expr.derived.(^ast.Ident)
+		if !is_ident {
+			return {}, false
+		}
+		return resolve_method_key_from_name_internal(collection, base.name, v.field.name, visited, depth)
+	case ^ast.Ident:
+		return resolve_method_key_from_name_internal(collection, default_pkg, v.name, visited, depth)
+	case:
+		return {}, false
 	}
 }
 
@@ -734,31 +1004,95 @@ get_method_from_first_arg :: proc(
 	method: Method,
 	ok: bool,
 ) {
-	expr, _, unwrap_ok := unwrap_pointer_ident(first_arg_type)
-	if !unwrap_ok {
-		return {}, false
+	visited: [32]Method
+	return resolve_method_key_from_expr(collection, first_arg_type, default_pkg, &visited, 0)
+}
+
+// Resolves a receiver's (package, name) pair through type aliases so that aliases
+// share the same fake-method set as their underlying type.
+resolve_method_key_for_name :: proc(collection: ^SymbolCollection, pkg, name: string) -> Method {
+	visited: [32]Method
+	method, _ := resolve_method_key_from_name_internal(collection, pkg, name, &visited, 0)
+	return method
+}
+
+// Moves fake methods recorded under a type alias key to the canonical key once
+// all symbols in the collection are available (aliases may be defined in a file
+// indexed after the procedure that uses them).
+resolve_method_aliases :: proc(collection: ^SymbolCollection) {
+	if !collection.methods_need_alias_resolution {
+		return
+	}
+	collection.methods_need_alias_resolution = false
+
+	// Retry proc aliases and proc groups whose target symbols were not indexed yet.
+	pending_keys := make([dynamic]Method, 0, len(collection.pending_fake_methods), context.temp_allocator)
+	for key in collection.pending_fake_methods {
+		append(&pending_keys, key)
+	}
+	for key in pending_keys {
+		pkg, pkg_ok := collection.packages[key.pkg]
+		if !pkg_ok {
+			continue
+		}
+		symbol, symbol_ok := pkg.symbols[key.name]
+		if !symbol_ok {
+			continue
+		}
+
+		complete := true
+		#partial switch _ in symbol.value {
+		case SymbolProcedureValue:
+			collect_method(collection, symbol)
+		case SymbolProcedureGroupValue:
+			complete = collect_proc_group_method(collection, symbol)
+		case SymbolGenericValue:
+			visited := make(map[^Symbol]struct{}, context.temp_allocator)
+			complete = collect_alias_method(collection, symbol, &visited)
+		}
+
+		if complete {
+			delete_key(&collection.pending_fake_methods, key)
+		}
 	}
 
-	#partial switch v in expr.derived {
-	case ^ast.Selector_Expr:
-		ident, is_ident := v.expr.derived.(^ast.Ident)
-		if !is_ident {
-			return {}, false
-		}
-		method.pkg = get_index_unique_string(collection, ident.name)
-		method.name = get_index_unique_string(collection, v.field.name)
-	case ^ast.Ident:
-		if is_builtin_type_name(v.name) {
-			method.pkg = "$builtin"
-		} else {
-			method.pkg = default_pkg
-		}
-		method.name = get_index_unique_string(collection, v.name)
-	case:
-		return {}, false
+	Move :: struct {
+		from:    Method,
+		to:      Method,
+		symbols: [dynamic]Symbol,
 	}
 
-	return method, true
+	moves := make([dynamic]Move, context.temp_allocator)
+	defer delete(moves)
+
+	for _, &pkg in collection.packages {
+		clear(&moves)
+
+		for key, symbols in pkg.methods {
+			if key.pkg == "$builtin" || key.pkg == "" {
+				continue
+			}
+
+			visited: [32]Method
+			canonical, ok := resolve_method_key_from_name_internal(collection, key.pkg, key.name, &visited, 0)
+			if !ok || canonical == key {
+				continue
+			}
+
+			append(&moves, Move{from = key, to = canonical, symbols = symbols})
+		}
+
+		for move in moves {
+			target := &pkg.methods[move.to]
+			if target == nil {
+				pkg.methods[move.to] = make([dynamic]Symbol, collection.allocator)
+				target = &pkg.methods[move.to]
+			}
+			append(target, ..move.symbols[:])
+			delete_key(&pkg.methods, move.from)
+			delete(move.symbols)
+		}
+	}
 }
 
 is_builtin_type_name :: proc(name: string) -> bool {
@@ -783,6 +1117,13 @@ add_symbol_to_method :: proc(collection: ^SymbolCollection, pkg: ^SymbolPackage,
 	if symbols == nil {
 		pkg.methods[method] = make([dynamic]Symbol, collection.allocator)
 		symbols = &pkg.methods[method]
+	}
+	for existing in symbols {
+		if existing.name == symbol.name &&
+		   existing.pkg == symbol.pkg &&
+		   existing.uri == symbol.uri {
+			return
+		}
 	}
 	append(symbols, symbol)
 }
@@ -1167,6 +1508,7 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 	// Second pass: collect fake methods after all symbols and proc group members are recorded
 	if collection.config != nil && collection.config.enable_fake_method {
 		collect_fake_methods(collection, exprs, directory, uri)
+		collection.methods_need_alias_resolution = true
 	}
 
 	collect_imports(collection, file, directory)
