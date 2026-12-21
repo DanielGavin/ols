@@ -83,12 +83,7 @@ get_switch_cases_info :: proc(
 				} else {
 					reset_ast_context(ast_context)
 					if symbol, ok := resolve_type_expression(ast_context, clause); ok {
-						name := get_qualified_union_case_name(&symbol, ast_context, position_context)
-						//TODO: this is wrong for anonymous enums and structs, where the name field is "enum" or "struct" respectively but we want to use the full signature
-						//we also can't use the signature all the time because type aliases need to use specifically the alias name here and not the signature
-						if name == "" {
-							name = get_signature(ast_context, symbol)
-						}
+						name := get_union_case_type_name(&symbol, ast_context, position_context, clause)
 						if name != "" {
 							existing_cases[name] = {}
 						}
@@ -125,13 +120,7 @@ get_switch_cases_info :: proc(
 	for t, i in union_value.types {
 		reset_ast_context(ast_context)
 		if symbol, ok := resolve_type_expression(ast_context, t); ok {
-			case_name := get_qualified_union_case_name(&symbol, ast_context, position_context)
-			//TODO: this is wrong for anonymous enums and structs, where the name field is "enum" or "struct" respectively but we want to use the full signature
-			//we also can't use the signature all the time because type aliases need to use specifically the alias name here and not the signature
-			if case_name == "" {
-				case_name = get_signature(ast_context, symbol)
-			}
-			all_case_names[i] = case_name
+			all_case_names[i] = get_union_case_type_name(&symbol, ast_context, position_context, t)
 		} else {
 			all_case_names[i] = "invalid type expression"
 		}

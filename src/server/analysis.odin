@@ -2283,7 +2283,6 @@ resolve_location_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Ex
 	}
 	defer delete_key(&ast_context.recursion_map, node)
 
-	// TODO: there is likely more of these that will need to be added
 	#partial switch n in node.derived {
 	case ^ast.Ident:
 		if _, ok := keyword_map[n.name]; ok {
@@ -2296,10 +2295,19 @@ resolve_location_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Ex
 		return resolve_location_type_expression(ast_context, n.elem)
 	case ^ast.Dynamic_Array_Type:
 		return resolve_location_type_expression(ast_context, n.elem)
+	case ^ast.Fixed_Capacity_Dynamic_Array_Type:
+		return resolve_location_type_expression(ast_context, n.elem)
 	case ^ast.Pointer_Type:
 		return resolve_location_type_expression(ast_context, n.elem)
 	case ^ast.Multi_Pointer_Type:
 		return resolve_location_type_expression(ast_context, n.elem)
+	case ^ast.Matrix_Type:
+		return resolve_location_type_expression(ast_context, n.elem)
+	case ^ast.Map_Type:
+		if symbol, ok := resolve_location_type_expression(ast_context, n.value); ok {
+			return symbol, ok
+		}
+		return resolve_location_type_expression(ast_context, n.key)
 	case ^ast.Comp_Lit:
 		return resolve_location_type_expression(ast_context, n.type)
 	}
@@ -4216,7 +4224,6 @@ resolve_unresolved_symbol :: proc(ast_context: ^AstContext, symbol: ^Symbol) -> 
 
 // Resolves the location of the underlying type of the identifier
 resolve_location_type_identifier :: proc(ast_context: ^AstContext, node: ast.Ident) -> (Symbol, bool) {
-	// TODO: Will also likely need to add more cases here as they come up
 	if local, ok := get_local(ast_context^, node); ok {
 		#partial switch n in local.rhs.derived {
 		case ^ast.Ident:
@@ -4227,10 +4234,23 @@ resolve_location_type_identifier :: proc(ast_context: ^AstContext, node: ast.Ide
 			return resolve_location_type_expression(ast_context, n.elem)
 		case ^ast.Dynamic_Array_Type:
 			return resolve_location_type_expression(ast_context, n.elem)
-		case ^ast.Selector_Expr:
-			return resolve_selector_expression(ast_context, n)
+		case ^ast.Fixed_Capacity_Dynamic_Array_Type:
+			return resolve_location_type_expression(ast_context, n.elem)
 		case ^ast.Pointer_Type:
 			return resolve_location_type_expression(ast_context, n.elem)
+		case ^ast.Multi_Pointer_Type:
+			return resolve_location_type_expression(ast_context, n.elem)
+		case ^ast.Matrix_Type:
+			return resolve_location_type_expression(ast_context, n.elem)
+		case ^ast.Map_Type:
+			if symbol, ok := resolve_location_type_expression(ast_context, n.value); ok {
+				return symbol, ok
+			}
+			return resolve_location_type_expression(ast_context, n.key)
+		case ^ast.Comp_Lit:
+			return resolve_location_type_expression(ast_context, n.type)
+		case ^ast.Selector_Expr:
+			return resolve_selector_expression(ast_context, n)
 		case ^ast.Unary_Expr:
 			return resolve_location_type_expression(ast_context, n.expr)
 		case ^ast.Type_Cast:

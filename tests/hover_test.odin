@@ -4889,6 +4889,32 @@ ast_hover_parapoly_union_with_where_clause :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_hover_poly_struct_type_parameter_use :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: struct($T: typeid) {
+			field: T{*},
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.$T :: typeid")
+}
+
+@(test)
+ast_hover_poly_union_type_parameter_use :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Bar :: union($T: typeid) {
+			T{*},
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.$T :: typeid")
+}
+
+@(test)
 ast_hover_proc_named_return_parens :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test

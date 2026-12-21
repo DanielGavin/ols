@@ -1547,19 +1547,33 @@ get_file_comment :: proc(
 	^ast.Comment_Group,
 	int,
 ) {
-	// TODO: linear scan might be a bit slow for files with lots of comments?
-	for i := start_index; i < len(file.comments); i += 1 {
-		c := file.comments[i]
-		if c.pos.line == line {
-			for item, j in c.list {
-				comment := new_type(ast.Comment_Group, item.pos, parser.end_pos(item), allocator)
-				if j == len(c.list) - 1 {
-					comment.list = c.list[j:]
-				} else {
-					comment.list = c.list[j:j + 1]
-				}
-				return comment, i
+	comments := file.comments
+	start := max(start_index, 0)
+	if start >= len(comments) {
+		return nil, -1
+	}
+
+	lo := start
+	hi := len(comments)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if comments[mid].pos.line < line {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	for i := lo; i < len(comments) && comments[i].pos.line == line; i += 1 {
+		c := comments[i]
+		for item, j in c.list {
+			comment := new_type(ast.Comment_Group, item.pos, parser.end_pos(item), allocator)
+			if j == len(c.list) - 1 {
+				comment.list = c.list[j:]
+			} else {
+				comment.list = c.list[j:j + 1]
 			}
+			return comment, i
 		}
 	}
 	return nil, -1
@@ -1577,21 +1591,36 @@ get_file_doc :: proc(
 	^ast.Comment_Group,
 	int,
 ) {
-	for i := start_index; i < len(file.comments); i += 1 {
-		c := file.comments[i]
-		if c.end.line == end_line {
-			docs := new_type(ast.Comment_Group, c.pos, c.end, allocator)
-			if start_line != -1 {
-				for item, j in c.list {
-					if item.pos.line >= start_line {
-						docs.list = c.list[j:]
-						return docs, i
-					}
+	comments := file.comments
+	start := max(start_index, 0)
+	if start >= len(comments) {
+		return nil, -1
+	}
+
+	lo := start
+	hi := len(comments)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if comments[mid].end.line < end_line {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+
+	if lo < len(comments) && comments[lo].end.line == end_line {
+		c := comments[lo]
+		docs := new_type(ast.Comment_Group, c.pos, c.end, allocator)
+		if start_line != -1 {
+			for item, j in c.list {
+				if item.pos.line >= start_line {
+					docs.list = c.list[j:]
+					return docs, lo
 				}
 			}
-			docs.list = c.list
-			return docs, i
 		}
+		docs.list = c.list
+		return docs, lo
 	}
 	return nil, -1
 }

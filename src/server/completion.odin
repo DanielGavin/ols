@@ -2298,6 +2298,21 @@ get_qualified_union_case_name :: proc(
 	return strings.to_string(sb)
 }
 
+get_union_case_type_name :: proc(
+	symbol: ^Symbol,
+	ast_context: ^AstContext,
+	position_context: ^DocumentPositionContext,
+	type_expr: ^ast.Expr,
+) -> string {
+	if .Anonymous in symbol.flags && type_expr != nil {
+		return node_to_string(type_expr)
+	}
+	if symbol.name == "" {
+		return get_signature(ast_context, symbol^)
+	}
+	return get_qualified_union_case_name(symbol, ast_context, position_context)
+}
+
 write_poly_names :: proc(sb: ^strings.Builder, poly_names: []string) {
 	if len(poly_names) > 0 {
 		strings.write_string(sb, "(")
@@ -2344,9 +2359,12 @@ get_type_switch_completion :: proc(
 		if union_value, ok := unwrap_union(ast_context, assign.rhs[0]); ok {
 			for type, i in union_value.types {
 				if symbol, ok := resolve_type_expression(ast_context, union_value.types[i]); ok {
-					//TODO: using symbol.name is wrong for anonymous enums and structs, where the name field is "enum" or "struct" respectively but we want to use the full signature
-					//we also can't use the signature all the time because type aliases need to use specifically the alias name here and not the signature
-					name := symbol.name == "" ? get_signature(ast_context, symbol) : symbol.name
+					name := symbol.name
+					if .Anonymous in symbol.flags {
+						name = node_to_string(union_value.types[i])
+					} else if name == "" {
+						name = get_signature(ast_context, symbol)
+					}
 					if name in used_unions {
 						continue
 					}
@@ -2354,8 +2372,12 @@ get_type_switch_completion :: proc(
 					item := CompletionItem {
 						kind = .EnumMember,
 					}
-					item.label =
-						symbol.name == "" ? name : get_qualified_union_case_name(&symbol, ast_context, position_context)
+					item.label = get_union_case_type_name(
+						&symbol,
+						ast_context,
+						position_context,
+						union_value.types[i],
+					)
 					item.detail = item.label
 					if position_context.implicit_selector_expr != nil {
 						if remove_edit, ok := create_implicit_selector_remove_edit(position_context); ok {

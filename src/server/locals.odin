@@ -39,13 +39,12 @@ get_locals :: proc(ast_context: ^AstContext, position_context: ^DocumentPosition
 	if position_context.enum_type != nil {
 		get_locals_enum_fields(position_context.enum_type, ast_context, position_context)
 	}
-	// TODO: add support and fix up the way poly types are handled
-	// if position_context.struct_type != nil {
-	// 	get_locals_poly(ast_context.file, position_context.struct_type.poly_params, ast_context)
-	// }
-	// if position_context.union_type != nil {
-	// 	get_locals_poly(ast_context.file, position_context.union_type.poly_params, ast_context)
-	// }
+	if position_context.struct_type != nil {
+		get_locals_poly(ast_context.file, position_context.struct_type.poly_params, ast_context)
+	}
+	if position_context.union_type != nil {
+		get_locals_poly(ast_context.file, position_context.union_type.poly_params, ast_context)
+	}
 }
 
 store_local :: proc(
@@ -265,11 +264,13 @@ get_generic_assignment :: proc(
 					get_generic_assignment(file, v.expr, ast_context, results, calls, flags, is_mutable)
 				}
 			case:
+				// Type cast such as `My_Enum(1)` or `pkg.My_Enum(1)`.
 				if ident, ok := v.expr.derived.(^ast.Ident); ok {
-					//TODO: Simple assumption that you are casting it the type.
 					type_ident := new_type(ast.Ident, ident.pos, ident.end, ast_context.allocator)
 					type_ident.name = ident.name
 					append(results, type_ident)
+				} else if _, ok := v.expr.derived.(^ast.Selector_Expr); ok {
+					append(results, v.expr)
 				}
 			}
 		}

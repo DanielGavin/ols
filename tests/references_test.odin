@@ -1801,3 +1801,29 @@ ast_reference_range_over_string_index :: proc(t: ^testing.T) {
 
 	test.expect_reference_locations(t, &source, locations[:])
 }
+
+@(test)
+reference_selector_base_deref_expr :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Inner :: struct {
+			field: int,
+		}
+
+		main :: proc() {
+			inner: Inner
+			p := &inner
+			_ = p{*}^.field
+		}
+		`,
+	}
+
+	test.expect_reference_locations(
+		t,
+		&source,
+		{
+			{range = {start = {line = 7, character = 3}, end = {line = 7, character = 4}}},
+			{range = {start = {line = 8, character = 7}, end = {line = 8, character = 8}}},
+		},
+	)
+}

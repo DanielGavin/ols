@@ -6157,3 +6157,53 @@ ast_completion_or_return_field :: proc(t: ^testing.T) {
 	test.expect_completion_docs(t, &source, "", {"Foo.foo: int"})
 }
 
+
+@(test)
+ast_completion_union_switch_anonymous_cases :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+U :: union {
+	struct { x: int },
+	enum { A, B },
+}
+
+main :: proc() {
+	u: U
+	switch v in u {
+	case struct { x: int }:
+	case e{*}
+	}
+}
+`,
+	}
+
+	test.expect_completion_docs(t, &source, "", {"enum{A, B}"}, {"struct{x: int}"})
+}
+
+@(test)
+local_type_cast_qualified_enum_completion :: proc(t: ^testing.T) {
+	packages := make([dynamic]test.Package, context.temp_allocator)
+
+	append(
+		&packages,
+		test.Package {
+			pkg = "lib",
+			source = `package lib
+			My_Enum :: enum { A, B }
+			`,
+		},
+	)
+
+	source := test.Source {
+		main = `package test
+		import "lib"
+		main :: proc() {
+			v := lib.My_Enum(1)
+			_ = v{*}
+		}
+		`,
+		packages = packages[:],
+	}
+
+	test.expect_completion_docs(t, &source, "", {"test.v: lib.My_Enum"})
+}

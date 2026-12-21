@@ -976,3 +976,51 @@ ast_type_definition_package_proc :: proc(t: ^testing.T) {
 
 	test.expect_type_definition_locations(t, &source, locations[:])
 }
+
+@(test)
+ast_type_definition_fixed_capacity_dynamic_array_local :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Vec :: struct {}
+		main :: proc () {
+			x: [dynamic; 2]Vec
+			_ = x{*}
+		}
+		`,
+	}
+
+	locations := []common.Location{{range = {start = {line = 1, character = 2}, end = {line = 1, character = 5}}}}
+	test.expect_type_definition_locations(t, &source, locations[:])
+}
+
+@(test)
+ast_type_definition_multi_pointer_local :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Vec :: struct {}
+		main :: proc () {
+			x: [^]Vec
+			_ = x{*}
+		}
+		`,
+	}
+
+	locations := []common.Location{{range = {start = {line = 1, character = 2}, end = {line = 1, character = 5}}}}
+	test.expect_type_definition_locations(t, &source, locations[:])
+}
+
+@(test)
+ast_type_definition_map_local :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Vec :: struct {}
+		main :: proc () {
+			x: map[string]Vec
+			_ = x{*}
+		}
+		`,
+	}
+
+	locations := []common.Location{{range = {start = {line = 1, character = 2}, end = {line = 1, character = 5}}}}
+	test.expect_type_definition_locations(t, &source, locations[:])
+}
