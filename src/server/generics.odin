@@ -2,7 +2,6 @@ package server
 
 import "core:strings"
 import "core:odin/ast"
-import "core:reflect"
 
 import "src:common"
 import "src:spall"
@@ -206,19 +205,7 @@ resolve_poly :: proc(
 	}
 
 	if type_ident != nil {
-		call_node_id := reflect.union_variant_typeid(call_node.derived)
-		specialization_id := reflect.union_variant_typeid(specialization.derived)
-		if ast_context.position_hint == .TypeDefinition && call_node_id == specialization_id {
-			// TODO: Fix this so it doesn't need to be aware that we're in a type definition
-			// if the specialization type matches the type of the parameter passed to the proc
-			// we store that rather than the specialization so we can follow it correctly
-			// for things like `textDocument/typeDefinition`
-			save_poly_map(
-				type_ident,
-				make_ident_ast(ast_context, call_node.pos, call_node.end, call_symbol.name),
-				poly_map,
-			)
-		} else if expr := build_poly_source_expr(ast_context, call_node, call_symbol, param_pointers); expr != nil {
+		if expr := build_poly_source_expr(ast_context, call_node, call_symbol, param_pointers); expr != nil {
 			save_poly_map(type_ident, expr, poly_map)
 		}
 	}
