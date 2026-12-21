@@ -3866,13 +3866,23 @@ resolve_implicit_selector :: proc(
 ) {
 	if position_context.binary != nil {
 		if position_in_node(position_context.binary, position_context.position) {
-			// We resolve whichever is not the implicit_selector
-			if implicit, ok := position_context.binary.left.derived.(^ast.Implicit_Selector_Expr); ok {
-				if result, ok := resolve_value_type_expression(ast_context, position_context.binary.right); ok {
+			binary := position_context.binary
+			// Resolve the operand that supplies the contextual type for the
+			// implicit selector / untyped compound literal.
+			if _, ok := binary.left.derived.(^ast.Implicit_Selector_Expr); ok {
+				if result, result_ok := resolve_value_type_expression(ast_context, binary.right); result_ok {
 					return result, true
 				}
 			}
-			if result, ok := resolve_value_type_expression(ast_context, position_context.binary.left); ok {
+			if _, ok := binary.right.derived.(^ast.Implicit_Selector_Expr); ok {
+				if result, result_ok := resolve_value_type_expression(ast_context, binary.left); result_ok {
+					return result, true
+				}
+			}
+			if result, result_ok := resolve_value_type_expression(ast_context, binary.left); result_ok {
+				return result, true
+			}
+			if result, result_ok := resolve_value_type_expression(ast_context, binary.right); result_ok {
 				return result, true
 			}
 		}

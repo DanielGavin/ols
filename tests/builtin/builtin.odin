@@ -2,6 +2,7 @@ package ols_builtin
 
 // Procedures
 @builtin len :: proc(array: Array_Type) -> int ---
+@builtin card :: proc(s: $S/bit_set[$E; $U]) -> int ---
 @builtin cap :: proc(array: Array_Type) -> int ---
 
 @builtin expand_values   :: proc(value: Struct_Or_Array) -> (A, B, C, ...) ---

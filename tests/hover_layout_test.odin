@@ -60,7 +60,8 @@ Distinct :: distinct Basic
 Alias :: [4]Basic
 Small :: enum u8 { A, B }
 SizeOf :: struct { a: [size_of(Basic)]u8 }
-UsingS :: struct { using base: Basic, extra: u32 }`
+UsingS :: struct { using base: Basic, extra: u32 }
+EnumExplicit :: struct { bs: bit_set[E2], arr: #sparse[E2]u8, arr3: #sparse[E3Exp]u8, bs3: bit_set[E3Exp] }`
 
 @(private = "file")
 LAYOUT_HEADER :: `package test
@@ -68,6 +69,9 @@ LAYOUT_HEADER :: `package test
 N :: 5
 E3 :: enum { A, B, C }
 E10 :: enum { A = 10, B = 20 }
+E1 :: enum { A = 1, B }
+E2 :: enum { X = int(E1.B) + 2, Y, Z = 1 << 3 }
+E3Exp :: enum { P = 2 * len([?]u8{ 0 }), Q }
 Maybe :: union($T: typeid) { T }
 `
 
@@ -307,6 +311,11 @@ hover_layout_sizeof :: proc(t: ^testing.T) {
 @(test)
 hover_layout_usings :: proc(t: ^testing.T) {
 	expect_type_layout(t, "UsingS", "size=32, align=8")
+}
+
+@(test)
+hover_layout_enum_explicit_values :: proc(t: ^testing.T) {
+	expect_type_layout(t, "EnumExplicit", "size=9, align=1")
 }
 
 @(test)

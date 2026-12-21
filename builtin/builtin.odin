@@ -4,6 +4,8 @@ package ols_builtin
 
 
 @builtin len :: proc(array: Array_Type) -> int ---
+// `card` returns the number of bits that are set in a bit_set—its cardinality
+@builtin card :: proc(s: $S/bit_set[$E; $U]) -> int ---
 @builtin cap :: proc(array: Array_Type) -> int ---
 
 @builtin expand_values   :: proc(value: Struct_Or_Array) -> (A, B, C, ..) ---
