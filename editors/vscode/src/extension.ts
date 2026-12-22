@@ -35,19 +35,15 @@ const JSON5 = require('json5')
 export const OLS_CONFIG_JSON_NAME  = "ols.json";
 export const OLS_CONFIG_JSONC_NAME = "ols.jsonc";
 
-async function findOlsConfigFile(folder: string): Promise<string | undefined> {
-	const json_path  = path.join(folder, OLS_CONFIG_JSON_NAME);
-	const jsonc_path = path.join(folder, OLS_CONFIG_JSONC_NAME);
-	const [json_exists, jsonc_exists] = await Promise.all([
-		fs.access(json_path,  constants.F_OK).then(() => true, () => false),
-		fs.access(jsonc_path, constants.F_OK).then(() => true, () => false),
-	]);
-	if (json_exists && jsonc_exists) {
-		log.warn(`Both ${OLS_CONFIG_JSON_NAME} and ${OLS_CONFIG_JSONC_NAME} exist in ${folder}; preferring ${OLS_CONFIG_JSONC_NAME}`);
+async function findOlsConfigFiles(folder: string): Promise<string[]> {
+	const files: string[] = [];
+	for (const name of [OLS_CONFIG_JSON_NAME, OLS_CONFIG_JSONC_NAME]) {
+		const file = path.join(folder, name);
+		if (await fs.access(file, constants.F_OK).then(() => true, () => false)) {
+			files.push(file);
+		}
 	}
-	if (jsonc_exists) return jsonc_path;
-	if (json_exists) return json_path;
-	return undefined;
+	return files;
 }
 
 const defaultConfig = JSON.stringify(
@@ -148,10 +144,10 @@ export async function activate(context: vscode.ExtensionContext) {
 
 	const projectConfigFolder = workspaceFolder.uri.fsPath;
 	const userConfigFolder = path.dirname(serverPath);
-	const projectConfigPath = await findOlsConfigFile(projectConfigFolder);
-	const userConfigPath = await findOlsConfigFile(userConfigFolder);
+	const projectConfigFiles = await findOlsConfigFiles(projectConfigFolder);
+	const userConfigFiles = await findOlsConfigFiles(userConfigFolder);
 
-	if (!projectConfigPath && !userConfigPath) {
+	if (!projectConfigFiles.length && !userConfigFiles.length) {
 		if (config.askCreateOLS) {
 			const userResponse = await vscode.window.showInformationMessage(
 				"No ols config file found. Do you wish to create one?",
@@ -168,10 +164,8 @@ export async function activate(context: vscode.ExtensionContext) {
 				);
 				if (clarification == "This project") {
 					createOrEditProjectConfig();
-					parseOlsFile(config, projectConfigFolder);
 				} else {
 					createOrEditUserConfig(serverPath);
-					parseOlsFile(config, userConfigFolder);
 				}
 			} else if (userResponse === "Don't ask again") {
 				config.updateAskCreateOLS(false);
@@ -182,7 +176,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	// parse ols file first, so we can pass it to "isOdinInstalled"
 	// in order to check if the path to odin was defined in the ols file
 	try {
-		await parseOlsFile(config, projectConfigFolder);
+		await parseOlsFiles(config, [userConfigFolder, projectConfigFolder]);
 	}
 	catch (error) {
 		log.error("Failed to parse ols configuration");
@@ -215,7 +209,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
 	client.start();
 
-	watchOlsConfigFile(ctx, projectConfigFolder);
+	watchOlsConfigFile(ctx, [userConfigFolder, projectConfigFolder]);
 }
 
 async function bootstrap(config: Config, state: PersistentState): Promise<string> {
@@ -291,7 +285,8 @@ export function createOrEditUserConfig(serverPath: string) {
 }
 
 async function openFileAndCreateIfNotExists(folder: string, defaultContents: string) {
-	const filePath = await findOlsConfigFile(folder) ?? path.join(folder, OLS_CONFIG_JSON_NAME);
+	const files = await findOlsConfigFiles(folder);
+	const filePath = files[files.length - 1] ?? path.join(folder, OLS_CONFIG_JSON_NAME);
 	console.log(filePath);
 
 	vscode.workspace.openTextDocument(filePath).then(
@@ -306,18 +301,29 @@ async function openFileAndCreateIfNotExists(folder: string, defaultContents: str
 
 }
 
-export async function parseOlsFile(config: Config, folder: string) {
-	/*
-		We have to parse the collections that they have specificed through the json(This will be changed when odin gets it's own builder files)
-	*/
-	const file = await findOlsConfigFile(folder);
-	if (!file) return;
-	const data = await fs.readFile(file);
-	const conf = JSON5.parse(data.toString());
-	config.collections = conf.collections;
-	if (conf.hasOwnProperty("odin_command")) {
-		config.odinCommand = conf.odin_command;
+export async function parseOlsFiles(config: Config, folders: string[]) {
+	const collections = new Map<string, any>();
+	config.odinCommand = null;
+
+	for (const folder of new Set(folders)) {
+		for (const file of await findOlsConfigFiles(folder)) {
+			try {
+				const data = await fs.readFile(file);
+				const conf = JSON5.parse(data.toString());
+				for (const collection of conf.collections ?? []) {
+					collections.delete(collection.name);
+					collections.set(collection.name, collection);
+				}
+				if (Object.prototype.hasOwnProperty.call(conf, "odin_command")) {
+					config.odinCommand = conf.odin_command;
+				}
+			} catch (error) {
+				log.error("Failed to parse ols configuration", file, error);
+			}
+		}
 	}
+
+	config.collections = Array.from(collections.values());
 }
 
 function serverPath(config: Config): string | null {

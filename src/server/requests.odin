@@ -793,18 +793,16 @@ request_initialize :: proc(
 		return
 	}
 
-	read_ols_config_from_directory :: proc(dir: string, config: ^common.Config, uri: common.Uri) -> bool {
-		json_path  := path.join(elems = {dir, OLS_CONFIG_JSON_NAME}, allocator = context.temp_allocator)
-		jsonc_path := path.join(elems = {dir, OLS_CONFIG_JSONC_NAME}, allocator = context.temp_allocator)
-		json_exists  := os.exists(json_path)
-		jsonc_exists := os.exists(jsonc_path)
-		if json_exists && jsonc_exists {
-			log.warnf("Both %v and %v exist in %v; preferring %v",
-				OLS_CONFIG_JSON_NAME, OLS_CONFIG_JSONC_NAME, dir, OLS_CONFIG_JSONC_NAME)
+	read_ols_config_from_directory :: proc(dir: string, config: ^common.Config, uri: common.Uri) {
+		json_path := path.join(elems = {dir, OLS_CONFIG_JSON_NAME}, allocator = context.temp_allocator)
+		if os.exists(json_path) {
+			read_ols_config(json_path, config, uri)
 		}
-		if jsonc_exists do return read_ols_config(jsonc_path, config, uri)
-		if json_exists  do return read_ols_config(json_path, config, uri)
-		return false
+
+		jsonc_path := path.join(elems = {dir, OLS_CONFIG_JSONC_NAME}, allocator = context.temp_allocator)
+		if os.exists(jsonc_path) {
+			read_ols_config(jsonc_path, config, uri)
+		}
 	}
 
 	project_uri := ""
