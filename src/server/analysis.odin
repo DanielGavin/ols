@@ -4972,6 +4972,38 @@ resolve_first_symbol_from_binary_expression :: proc(
 	return {}, false
 }
 
+@(private = "file")
+resolve_binary_operand_type :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> (Symbol, bool) {
+	#partial switch v in expr.derived {
+	case ^ast.Call_Expr:
+		if symbol, ok := resolve_type_expression(ast_context, v); ok {
+			if _, is_proc := symbol.value.(SymbolProcedureValue); is_proc {
+				return_types := get_proc_return_types(ast_context, symbol, v, true)
+				if len(return_types) > 0 {
+					return resolve_type_expression(ast_context, return_types[0])
+				}
+				return {}, false
+			}
+			return symbol, true
+		}
+		return {}, false
+	case ^ast.Selector_Call_Expr:
+		if symbol, ok := resolve_type_expression(ast_context, v); ok {
+			if _, is_proc := symbol.value.(SymbolProcedureValue); is_proc {
+				return_types := get_proc_return_types(ast_context, symbol, v.call, true)
+				if len(return_types) > 0 {
+					return resolve_type_expression(ast_context, return_types[0])
+				}
+				return {}, false
+			}
+			return symbol, true
+		}
+		return {}, false
+	}
+
+	return resolve_type_expression(ast_context, expr)
+}
+
 resolve_binary_expression :: proc(ast_context: ^AstContext, binary: ^ast.Binary_Expr) -> (Symbol, bool) {
 	if binary.left == nil || binary.right == nil {
 		return {}, false
@@ -4996,14 +5028,14 @@ resolve_binary_expression :: proc(ast_context: ^AstContext, binary: ^ast.Binary_
 		symbol_a, ok_a = resolve_binary_expression(ast_context, expr)
 	} else {
 		ast_context.use_locals = true
-		symbol_a, ok_a = resolve_type_expression(ast_context, binary.left)
+		symbol_a, ok_a = resolve_binary_operand_type(ast_context, binary.left)
 	}
 
 	if expr, ok := binary.right.derived.(^ast.Binary_Expr); ok {
 		symbol_b, ok_b = resolve_binary_expression(ast_context, expr)
 	} else {
 		ast_context.use_locals = true
-		symbol_b, ok_b = resolve_type_expression(ast_context, binary.right)
+		symbol_b, ok_b = resolve_binary_operand_type(ast_context, binary.right)
 	}
 
 	if symbol, ok := symbol_a.value.(SymbolProcedureValue); ok && len(symbol.return_types) > 0 {

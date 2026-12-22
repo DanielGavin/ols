@@ -7814,6 +7814,20 @@ ast_hover_range_iter_inherits_type :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_hover_range_iter_builtin_min_max_inherits_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s: u32 = 20
+			e: u32 = 92
+			for i{*} in min(s, e) ..= max(s, e) {}
+		}
+		`,
+	}
+	test.expect_hover(t, &source, "test.i: u32")
+}
+
+@(test)
 ast_hover_static_locals :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
