@@ -174,6 +174,39 @@ generic_constrained_generic_binds_full_type :: proc(t: ^testing.T) {
 }
 
 @(test)
+generic_constrained_pointer_dynamic_array_binds_full_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Inner :: struct { alpha: int }
+		Dummy :: proc(value: ^$T/[dynamic]$E) -> E { return value^[0] }
+		main :: proc() {
+			items: [dynamic]Inner
+			v := Dummy(&items)
+			_ = v{*}
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, "", {"test.v: test.Inner"})
+}
+
+@(test)
+generic_call_with_local_type_argument :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			Local :: struct { value: int }
+			identity :: proc(v: Local) -> Local { return v }
+			result := identity(Local{})
+			_ = result{*}
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, "", {"test.result: test.Local"})
+}
+
+@(test)
 generic_plain_poly_ident_in_slice_param :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test

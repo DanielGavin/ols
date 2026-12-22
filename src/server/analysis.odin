@@ -1829,9 +1829,12 @@ resolve_function_overload :: proc(ast_context: ^AstContext, group: ^ast.Proc_Gro
 
 resolve_call_arg_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Expr) -> (Symbol, bool) {
 	old_current_package := ast_context.current_package
+	old_use_locals := ast_context.use_locals
 	ast_context.current_package = ast_context.document_package
+	ast_context.use_locals = true
 	defer {
 		ast_context.current_package = old_current_package
+		ast_context.use_locals = old_use_locals
 	}
 
 	return resolve_type_expression(ast_context, node)
