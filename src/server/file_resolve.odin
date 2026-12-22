@@ -517,8 +517,24 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 
 		data.ast_context.call = old_call
 
-		for arg in n.args {
+		is_offset_of := is_offset_of_call(data.ast_context, n)
+
+		for arg, i in n.args {
 			data.position_context.position = arg.pos.offset
+
+			if is_offset_of && i == 1 && data.flag == .Field {
+				if member, ok := arg.derived.(^ast.Ident); ok &&
+				   (data.target_name == "" || member.name == data.target_name) {
+					if symbol, ok := resolve_offset_of_field(data.ast_context, n); ok {
+						data.symbols[cast(uintptr)arg] = SymbolAndNode {
+							node   = member,
+							symbol = symbol,
+						}
+					}
+				}
+				continue
+			}
+
 			resolve_node(arg, data)
 		}
 	case ^ast.Index_Expr:

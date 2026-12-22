@@ -4545,6 +4545,68 @@ resolve_container_allocator_location :: proc(ast_context: ^AstContext, container
 	return {}, false
 }
 
+is_offset_of_call :: proc(ast_context: ^AstContext, call: ^ast.Call_Expr) -> bool {
+	if call == nil || len(call.args) != 2 {
+		return false
+	}
+
+	ident, ok := call.expr.derived.(^ast.Ident)
+	if !ok || ident.name != "offset_of" {
+		return false
+	}
+
+	symbol, found := resolve_location_identifier(ast_context, ident^)
+	return found && symbol.pkg == "$builtin"
+}
+
+resolve_offset_of_field :: proc(ast_context: ^AstContext, call: ^ast.Call_Expr) -> (symbol: Symbol, ok: bool) {
+	if !is_offset_of_call(ast_context, call) {
+		return {}, false
+	}
+
+	member, member_ok := call.args[1].derived.(^ast.Ident)
+	if !member_ok {
+		return {}, false
+	}
+
+	type_symbol, type_ok := resolve_type_expression(ast_context, call.args[0])
+	if !type_ok {
+		return {}, false
+	}
+
+	#partial switch v in type_symbol.value {
+	case SymbolStructValue:
+		for name, i in v.names {
+			if strings.compare(name, member.name) != 0 {
+				continue
+			}
+
+			symbol = type_symbol
+			if v.from_usings[i] != -1 || symbol_struct_value_has_objc_ivar(v, i) {
+				symbol.uri = common.create_uri(v.types[i].pos.file, ast_context.allocator).uri
+			}
+			symbol.range = v.ranges[i]
+			symbol.type = .Field
+			symbol.name = name
+			return symbol, true
+		}
+	case SymbolBitFieldValue:
+		for name, i in v.names {
+			if strings.compare(name, member.name) != 0 {
+				continue
+			}
+
+			symbol = type_symbol
+			symbol.range = v.ranges[i]
+			symbol.type = .Field
+			symbol.name = name
+			return symbol, true
+		}
+	}
+
+	return {}, false
+}
+
 resolve_location_selector :: proc(ast_context: ^AstContext, selector_expr: ^ast.Node) -> (symbol: Symbol, ok: bool) {
 	reset_ast_context(ast_context)
 

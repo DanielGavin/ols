@@ -27,6 +27,20 @@ prepare_references :: proc(
 
 	pkg := ""
 
+	if position_context.call != nil && position_context.identifier != nil {
+		if call, call_ok := position_context.call.derived.(^ast.Call_Expr); call_ok &&
+		   is_offset_of_call(ast_context, call) &&
+		   position_in_node(call.args[1], position_context.position) {
+			if symbol, ok = resolve_offset_of_field(ast_context, call); ok {
+				if symbol.uri == "" {
+					symbol.uri = document.uri.uri
+				}
+				return symbol, .Field, true
+			}
+			return
+		}
+	}
+
 	if position_context.label != nil && position_in_node(position_context.label, position_context.position) {
 		if symbol, ok := resolve_label(ast_context, position_context.label.name); ok {
 			return symbol, .Identifier, true

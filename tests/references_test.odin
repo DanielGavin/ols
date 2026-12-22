@@ -1329,6 +1329,66 @@ ast_reference_struct_field_bitfield_backing_type :: proc(t: ^testing.T) {
 }
 
 @(test)
+reference_struct_field_offset_of_declaration :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		My_Struct :: struct {
+			a: u32,
+			b{*}: u32,
+		}
+
+		#assert(offset_of(My_Struct, b) == 4)
+
+		main :: proc() {
+			b := 1
+			_ = b
+			_ = offset_of(My_Struct, b)
+		}
+		`,
+	}
+
+	test.expect_reference_locations(
+		t,
+		&source,
+		{
+			{range = {start = {line = 3, character = 3}, end = {line = 3, character = 4}}},
+			{range = {start = {line = 6, character = 31}, end = {line = 6, character = 32}}},
+			{range = {start = {line = 11, character = 28}, end = {line = 11, character = 29}}},
+		},
+	)
+}
+
+@(test)
+reference_struct_field_offset_of_usage :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		My_Struct :: struct {
+			a: u32,
+			b: u32,
+		}
+
+		#assert(offset_of(My_Struct, b{*}) == 4)
+
+		main :: proc() {
+			b := 1
+			_ = b
+			_ = offset_of(My_Struct, b)
+		}
+		`,
+	}
+
+	test.expect_reference_locations(
+		t,
+		&source,
+		{
+			{range = {start = {line = 3, character = 3}, end = {line = 3, character = 4}}},
+			{range = {start = {line = 6, character = 31}, end = {line = 6, character = 32}}},
+			{range = {start = {line = 11, character = 28}, end = {line = 11, character = 29}}},
+		},
+	)
+}
+
+@(test)
 ast_references_comp_lit_map_key :: proc(t: ^testing.T) {
 	source := test.Source {
 		main     = `package test
