@@ -889,25 +889,118 @@ get_attribute_completion :: proc(
 	return false
 }
 
-completion_items_directives: []CompletionResult
+struct_directive_names :: []string {
+	"align",
+	"all_or_none",
+	"max_field_align",
+	"min_field_align",
+	"no_copy",
+	"packed",
+	"raw_union",
+	"simple",
+}
 
-@(init)
-_init_completion_items_directives :: proc "contextless" () {
-	context = runtime.default_context()
-	directives := make([dynamic]CompletionResult, 0, len(directive_docs), allocator = context.allocator)
-	for name, doc in directive_docs {
-		documentation := MarkupContent {
-			kind  = "markdown",
-			value = doc,
+union_directive_names :: []string {
+	"align",
+	"no_nil",
+	"shared_nil",
+}
+
+switch_directive_names :: []string {
+	"partial",
+}
+
+range_directive_names :: []string {
+	"reverse",
+	"unroll",
+}
+
+for_directive_names :: []string {
+	"unroll",
+}
+
+procedure_directive_names :: []string {
+	"bounds_check",
+	"no_bounds_check",
+	"optional_allocator_error",
+	"optional_ok",
+	"type_assert",
+	"no_type_assert",
+}
+
+general_directive_names :: []string {
+	"any_int",
+	"assert",
+	"branch_location",
+	"bounds_check",
+	"by_ptr",
+	"caller_expression",
+	"caller_location",
+	"config",
+	"c_vararg",
+	"defined",
+	"directory",
+	"exists",
+	"file",
+	"force_inline",
+	"force_no_inline",
+	"hash",
+	"line",
+	"load",
+	"load_directory",
+	"load_hash",
+	"location",
+	"must_tail",
+	"no_alias",
+	"no_bounds_check",
+	"no_broadcast",
+	"no_capture",
+	"no_type_assert",
+	"optional_allocator_error",
+	"optional_ok",
+	"panic",
+	"partial",
+	"procedure",
+	"reverse",
+	"row_major",
+	"column_major",
+	"simd",
+	"soa",
+	"soa_split",
+	"sparse",
+	"subtype",
+	"type",
+	"type_assert",
+	"unroll",
+}
+
+@(private = "file")
+append_directive_completions :: proc(results: ^[dynamic]CompletionResult, names: []string) {
+	for name in names {
+		item := CompletionItem {
+			label = name,
+			kind  = .Constant,
 		}
-		append(
-			&directives,
-			CompletionResult {
-				completion_item = CompletionItem{label = name, kind = .Constant, documentation = documentation},
-			},
-		)
+		if doc, ok := directive_docs[name]; ok {
+			item.documentation = MarkupContent {
+				kind  = "markdown",
+				value = doc,
+			}
+		}
+		append(results, CompletionResult{completion_item = item})
 	}
-	completion_items_directives = directives[:]
+}
+
+@(private = "file")
+directive_is_before_body :: proc(position_context: ^DocumentPositionContext, keyword: tokenizer.Pos) -> bool {
+	start := max(keyword.offset, 0)
+	end := min(position_context.position, len(position_context.file.src))
+	for i := start; i < end; i += 1 {
+		if position_context.file.src[i] == '{' {
+			return false
+		}
+	}
+	return true
 }
 
 get_directive_completion :: proc(
@@ -919,8 +1012,55 @@ get_directive_completion :: proc(
 
 	is_incomplete := false
 
-	// Right now just return all the possible completions, but later on I should give the context specific ones
-	append(results, ..completion_items_directives[:])
+	if position_context.tag_stmt != nil &&
+	   position_context.tag_stmt.stmt != nil &&
+	   position_context.position < position_context.tag_stmt.stmt.pos.offset {
+		#partial switch stmt in position_context.tag_stmt.stmt.derived {
+		case ^ast.Switch_Stmt, ^ast.Type_Switch_Stmt:
+			append_directive_completions(results, switch_directive_names)
+			return is_incomplete
+		case ^ast.Range_Stmt:
+			append_directive_completions(results, range_directive_names)
+			return is_incomplete
+		case ^ast.For_Stmt:
+			append_directive_completions(results, for_directive_names)
+			return is_incomplete
+		}
+	}
+
+	if position_context.struct_type != nil &&
+	   directive_is_before_body(position_context, position_context.struct_type.pos) {
+		append_directive_completions(results, struct_directive_names)
+		return is_incomplete
+	}
+
+	if position_context.union_type != nil &&
+	   directive_is_before_body(position_context, position_context.union_type.pos) {
+		append_directive_completions(results, union_directive_names)
+		return is_incomplete
+	}
+
+	if position_context.switch_stmt != nil && position_context.position < position_context.switch_stmt.pos.offset {
+		append_directive_completions(results, switch_directive_names)
+		return is_incomplete
+	}
+
+	if position_context.switch_type_stmt != nil &&
+	   position_context.position < position_context.switch_type_stmt.pos.offset {
+		append_directive_completions(results, switch_directive_names)
+		return is_incomplete
+	}
+
+	if position_context.function != nil &&
+	   position_context.function.type != nil &&
+	   position_context.position > position_context.function.type.end.offset &&
+	   (position_context.function.body == nil ||
+	    position_context.position < position_context.function.body.pos.offset) {
+		append_directive_completions(results, procedure_directive_names)
+		return is_incomplete
+	}
+
+	append_directive_completions(results, general_directive_names)
 	return is_incomplete
 }
 

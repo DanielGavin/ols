@@ -6207,3 +6207,60 @@ local_type_cast_qualified_enum_completion :: proc(t: ^testing.T) {
 
 	test.expect_completion_docs(t, &source, "", {"test.v: lib.My_Enum"})
 }
+
+@(test)
+completion_directive_general_context :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			#par{*}
+		}
+		`,
+	}
+	test.expect_completion_labels(t, &source, "", {"bounds_check"}, {"packed"})
+}
+
+@(test)
+completion_directive_struct_context :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: struct #p{*}acked {}
+		`,
+	}
+	test.expect_completion_labels(t, &source, "", {"packed", "no_copy"}, {"partial"})
+}
+
+@(test)
+completion_directive_union_context :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: union #n{*}o_nil {}
+		`,
+	}
+	test.expect_completion_labels(t, &source, "", {"no_nil", "shared_nil"}, {"packed"})
+}
+
+@(test)
+completion_directive_switch_context :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			x := 1
+			#par{*} switch x {}
+		}
+		`,
+	}
+	test.expect_completion_labels(t, &source, "", {"partial"}, {"packed"})
+}
+
+@(test)
+completion_directive_proc_tag_context :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Foo :: proc() -> int #par{*} {
+			return 0
+		}
+		`,
+	}
+	test.expect_completion_labels(t, &source, "", {"optional_ok"}, {"packed"})
+}

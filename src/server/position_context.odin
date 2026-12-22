@@ -55,6 +55,7 @@ DocumentPositionContext :: struct {
 	assign:                 ^ast.Assign_Stmt, //used for completion
 	switch_stmt:            ^ast.Switch_Stmt, //used for completion
 	switch_type_stmt:       ^ast.Type_Switch_Stmt, //used for completion
+	tag_stmt:               ^ast.Tag_Stmt, //used for directive completion
 	case_clause:            ^ast.Case_Clause, //used for completion
 	value_decl:             ^ast.Value_Decl, //used for completion
 	implicit_selector_expr: ^ast.Implicit_Selector_Expr,
@@ -355,6 +356,9 @@ fallback_position_context_completion :: proc(
 		position_context.implicit_selector_expr = s
 	} else if s, ok := e.derived.(^ast.Tag_Expr); ok {
 		position_context.tag = s.expr
+	} else if directive, ok := e.derived.(^ast.Basic_Directive); ok {
+		position_context.directive = directive
+		position_context.tag = e
 	} else if bad_expr, ok := e.derived.(^ast.Bad_Expr); ok {
 		//this is most likely because of use of 'in', 'context', etc.
 		//try to go back one dot.
@@ -763,6 +767,7 @@ get_document_position_node :: proc(node: ^ast.Node, position_context: ^DocumentP
 		get_document_position(n.expr, position_context)
 	case ^ast.Tag_Stmt:
 		r := n
+		position_context.tag_stmt = n
 		get_document_position(r.stmt, position_context)
 	case ^ast.Assign_Stmt:
 		position_context.assign = n
