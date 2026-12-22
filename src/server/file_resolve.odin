@@ -3,6 +3,7 @@ package server
 import "base:runtime"
 import "core:odin/ast"
 import "core:odin/tokenizer"
+import "core:slice"
 import "core:strings"
 
 import "src:common"
@@ -77,6 +78,7 @@ resolve_entire_file_internal :: proc(
 
 	position_context: DocumentPositionContext
 	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)
+	position_context.node_path = make([dynamic]^ast.Node, 0, context.temp_allocator)
 
 	get_globals(document.ast, &ast_context)
 
@@ -127,6 +129,7 @@ resolve_entire_file_for_references :: proc(
 
 	position_context: DocumentPositionContext
 	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)
+	position_context.node_path = make([dynamic]^ast.Node, 0, context.temp_allocator)
 
 	get_globals(document.ast, &ast_context)
 
@@ -283,6 +286,9 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 
 	spall.trace(#procedure)
 
+	append(&data.position_context.node_path, node)
+	defer pop(&data.position_context.node_path)
+
 	reset_ast_context(data.ast_context)
 
 	#partial switch n in node.derived {
@@ -321,6 +327,10 @@ resolve_node :: proc(node: ^ast.Node, data: ^FileResolveData) {
 		data.position_context.implicit = true
 		data.position_context.implicit_selector_expr = n
 		data.position_context.position = n.pos.offset
+		data.position_context.implicit_selector_path = slice.clone(
+			data.position_context.node_path[:],
+			context.temp_allocator,
+		)
 		if data.target_name == "" || n.field.name == data.target_name {
 			if symbol, ok := resolve_location_implicit_selector(data.ast_context, data.position_context, n); ok {
 				data.symbols[cast(uintptr)node] = SymbolAndNode {

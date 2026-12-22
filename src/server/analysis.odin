@@ -3868,6 +3868,422 @@ resolve_implicit_selector_comp_literal :: proc(
 	return {}, false
 }
 
+@(private = "file")
+is_implicit_selector_enum_type :: proc(symbol: Symbol) -> bool {
+	#partial switch _ in symbol.value {
+	case SymbolEnumValue, SymbolUnionValue, SymbolBitSetValue:
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+path_node_is :: proc(node: ^ast.Node, expr: ^ast.Expr) -> bool {
+	return node != nil && expr != nil && rawptr(node) == rawptr(expr)
+}
+
+@(private = "file")
+is_untyped_value_symbol :: proc(symbol: Symbol) -> bool {
+	#partial switch _ in symbol.value {
+	case SymbolUntypedValue:
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+resolve_implicit_selector_call_arg_hint :: proc(
+	ast_context: ^AstContext,
+	call: ^ast.Call_Expr,
+	arg_index: int,
+) -> (Symbol, bool) {
+	if call == nil || arg_index < 0 || arg_index >= len(call.args) {
+		return {}, false
+	}
+
+	old := ast_context.resolve_specific_overload
+	ast_context.resolve_specific_overload = true
+	defer {
+		ast_context.resolve_specific_overload = old
+	}
+
+	symbol, symbol_ok := resolve_type_expression(ast_context, call.expr)
+	if !symbol_ok {
+		return {}, false
+	}
+
+	#partial switch v in symbol.value {
+	case SymbolProcedureValue:
+		if len(v.arg_types) <= arg_index {
+			return {}, false
+		}
+
+		arg := v.arg_types[arg_index]
+		if field_value, field_ok := call.args[arg_index].derived.(^ast.Field_Value); field_ok {
+			if name, name_ok := field_value.field.derived.(^ast.Ident); name_ok {
+				if index, index_ok := get_field_list_name_index(name.name, v.arg_types); index_ok {
+					arg = v.arg_types[index]
+				}
+			}
+		}
+
+		type := arg.type
+		if type == nil {
+			type = arg.default_value
+		}
+		if type == nil {
+			return {}, false
+		}
+
+		return resolve_type_expression(ast_context, type)
+	case SymbolEnumValue:
+		return symbol, true
+	case SymbolStructValue:
+		if v.poly != nil {
+			if type, type_ok := get_field_list_type_at_index(v.poly.list, arg_index); type_ok {
+				return resolve_type_expression(ast_context, type)
+			}
+		}
+	case SymbolUnionValue:
+		if v.poly != nil {
+			if type, type_ok := get_field_list_type_at_index(v.poly.list, arg_index); type_ok {
+				return resolve_type_expression(ast_context, type)
+			}
+		}
+	}
+
+	return {}, false
+}
+
+Implicit_Selector_Source :: enum {
+	None,
+	Value_Decl,
+	Assign,
+	Return,
+	Call,
+	Index,
+	Comp_Lit,
+	Binary,
+	Switch,
+	Struct_Poly,
+	Union_Poly,
+	Field,
+}
+
+Implicit_Selector_Result :: struct {
+	symbol: Symbol,
+	source: Implicit_Selector_Source,
+}
+
+@(private = "file")
+resolve_implicit_selector_from_path :: proc(
+	ast_context: ^AstContext,
+	position_context: ^DocumentPositionContext,
+	path: []^ast.Node,
+) -> (result: Implicit_Selector_Result, ok: bool) {
+	if len(path) < 2 {
+		return {}, false
+	}
+
+	hint: Symbol
+	has_hint := false
+	source: Implicit_Selector_Source
+	current_proc: ^ast.Proc_Lit
+	current_switch: ^ast.Switch_Stmt
+
+	for i in 0 ..< len(path) - 1 {
+		node := path[i]
+		child := path[i + 1]
+		if node == nil || child == nil {
+			continue
+		}
+
+		#partial switch n in node.derived {
+		case ^ast.Value_Decl:
+			has_hint = false
+			if n.type != nil {
+				for value in n.values {
+					if path_node_is(child, value) {
+						if resolved, resolved_ok := resolve_type_expression(ast_context, n.type); resolved_ok {
+							hint = resolved
+							has_hint = true
+							source = .Value_Decl
+						}
+						break
+					}
+				}
+			}
+		case ^ast.Assign_Stmt:
+			has_hint = false
+			if len(n.lhs) == len(n.rhs) {
+				for rhs, index in n.rhs {
+					if path_node_is(child, rhs) {
+						if resolved, resolved_ok := resolve_type_expression(ast_context, n.lhs[index]); resolved_ok {
+							hint = resolved
+							has_hint = true
+							source = .Assign
+						}
+						break
+					}
+				}
+			}
+		case ^ast.Return_Stmt:
+			has_hint = false
+			if n.results != nil {
+				return_index := 0
+				matched := false
+				for result, index in n.results {
+					if path_node_is(child, result) {
+						return_index = index
+						matched = true
+						break
+					}
+				}
+
+				if matched {
+					fn := current_proc
+					if fn == nil {
+						fn = position_context.function
+					}
+					if fn != nil && fn.type != nil && fn.type.results != nil &&
+					   len(fn.type.results.list) > return_index {
+						field := fn.type.results.list[return_index]
+						type := field.type
+						if type == nil {
+							type = field.default_value
+						}
+						if type != nil {
+							if resolved, resolved_ok := resolve_type_expression(ast_context, type); resolved_ok {
+								hint = resolved
+								has_hint = true
+								source = .Return
+							}
+						}
+					}
+				}
+			}
+		case ^ast.Proc_Lit:
+			current_proc = n
+			has_hint = false
+		case ^ast.Switch_Stmt:
+			current_switch = n
+			has_hint = false
+		case ^ast.Case_Clause:
+			has_hint = false
+			if current_switch != nil && current_switch.cond != nil {
+				for item in n.list {
+					if path_node_is(child, item) {
+						if resolved, resolved_ok := resolve_type_expression(ast_context, current_switch.cond); resolved_ok {
+							hint = resolved
+							has_hint = true
+							source = .Switch
+						}
+						break
+					}
+				}
+			}
+		case ^ast.Comp_Lit:
+			outer_hint := hint
+			outer_has_hint := has_hint
+			outer_source := source
+			has_hint = false
+
+			child_in_elems := false
+			for elem in n.elems {
+				if path_node_is(child, elem) {
+					child_in_elems = true
+					break
+				}
+			}
+
+			if child_in_elems {
+				comp_symbol: Symbol
+				comp_ok := false
+				comp_source: Implicit_Selector_Source
+
+				if n.type != nil {
+					comp_symbol, comp_ok = resolve_type_expression(ast_context, n.type)
+					comp_source = .Comp_Lit
+				} else if outer_has_hint {
+					comp_symbol = outer_hint
+					comp_ok = true
+					comp_source = outer_source
+				} else {
+					comp_symbol, comp_ok = resolve_comp_literal(ast_context, position_context)
+					comp_source = .Comp_Lit
+				}
+
+				if comp_ok {
+					if resolved, resolved_ok := resolve_implicit_selector_comp_literal(
+						ast_context,
+						position_context,
+						comp_symbol,
+					); resolved_ok {
+						hint = resolved
+						has_hint = true
+						source = comp_source
+					}
+				}
+			}
+		case ^ast.Field_Value:
+			// The expected type for a field value or implicit selector field name is
+			// supplied by the enclosing compound literal or call argument.
+		case ^ast.Field:
+			has_hint = false
+			if n.type != nil && n.default_value != nil && path_node_is(child, n.default_value) {
+				if resolved, resolved_ok := resolve_type_expression(ast_context, n.type); resolved_ok {
+					hint = resolved
+					has_hint = true
+					source = .Field
+				}
+			}
+		case ^ast.Call_Expr:
+			has_hint = false
+			for arg, index in n.args {
+				if path_node_is(child, arg) {
+					if resolved, resolved_ok := resolve_implicit_selector_call_arg_hint(ast_context, n, index); resolved_ok {
+						hint = resolved
+						has_hint = true
+						source = .Call
+					}
+					break
+				}
+			}
+		case ^ast.Index_Expr:
+			has_hint = false
+			if path_node_is(child, n.index) {
+				if base_symbol, base_ok := resolve_type_expression(ast_context, n.expr); base_ok {
+					#partial switch v in base_symbol.value {
+					case SymbolFixedArrayValue:
+						if len_symbol, len_ok := resolve_type_expression(ast_context, v.len);
+						   len_ok && is_implicit_selector_enum_type(len_symbol) {
+							hint = len_symbol
+							has_hint = true
+							source = .Index
+						}
+					case SymbolMapValue:
+						if key_symbol, key_ok := resolve_type_expression(ast_context, v.key); key_ok {
+							hint = key_symbol
+							has_hint = true
+							source = .Index
+						}
+					}
+				}
+			}
+		case ^ast.Binary_Expr:
+			outer_hint := hint
+			outer_has_hint := has_hint
+			outer_source := source
+			hint = {}
+			has_hint = false
+
+			is_left := path_node_is(child, n.left)
+			is_right := path_node_is(child, n.right)
+			if is_left || is_right {
+				other := n.right if is_left else n.left
+				other_symbol, other_ok := resolve_value_type_expression(ast_context, other)
+				other_typed := other_ok && !is_untyped_value_symbol(other_symbol)
+
+				#partial switch n.op.kind {
+				case .Cmp_Eq, .Not_Eq:
+					if other_typed {
+						hint = other_symbol
+						has_hint = true
+						source = .Binary
+					}
+				case .In, .Not_In:
+					if is_left && other_ok {
+						#partial switch v in other_symbol.value {
+						case SymbolBitSetValue:
+							if resolved, resolved_ok := resolve_type_expression(ast_context, v.expr); resolved_ok {
+								hint = resolved
+								has_hint = true
+								source = .Binary
+							}
+						case SymbolMapValue:
+							if resolved, resolved_ok := resolve_type_expression(ast_context, v.key); resolved_ok {
+								hint = resolved
+								has_hint = true
+								source = .Binary
+							}
+						}
+					}
+				case:
+					if other_typed {
+						hint = other_symbol
+						has_hint = true
+						source = .Binary
+					} else if outer_has_hint {
+						hint = outer_hint
+						has_hint = true
+						source = outer_source
+					}
+				}
+			}
+		case ^ast.Paren_Expr:
+			if !path_node_is(child, n.expr) {
+				has_hint = false
+			}
+		case ^ast.Unary_Expr:
+			if !path_node_is(child, n.expr) {
+				has_hint = false
+			}
+		case ^ast.Deref_Expr:
+			if !path_node_is(child, n.expr) {
+				has_hint = false
+			}
+		case ^ast.Tag_Expr:
+			if !path_node_is(child, n.expr) {
+				has_hint = false
+			}
+		case ^ast.Selector_Expr:
+			has_hint = false
+		case ^ast.Selector_Call_Expr:
+			if !path_node_is(child, n.call) {
+				has_hint = false
+			}
+		case ^ast.Expr_Stmt, ^ast.Block_Stmt, ^ast.If_Stmt, ^ast.For_Stmt, ^ast.Range_Stmt,
+		     ^ast.When_Stmt, ^ast.Type_Switch_Stmt:
+			has_hint = false
+		case:
+		}
+	}
+
+	if has_hint && is_implicit_selector_enum_type(hint) {
+		return Implicit_Selector_Result{symbol = hint, source = source}, true
+	}
+
+	return {}, false
+}
+
+resolve_implicit_selector_result :: proc(
+	ast_context: ^AstContext,
+	position_context: ^DocumentPositionContext,
+) -> (
+	Implicit_Selector_Result,
+	bool,
+) {
+	path := position_context.implicit_selector_path
+	implicit_selector := position_context.implicit_selector_expr
+	path_matches :=
+		len(path) > 0 && implicit_selector != nil && rawptr(path[len(path) - 1]) == rawptr(implicit_selector)
+
+	if !path_matches && implicit_selector != nil && len(position_context.node_path) > 0 {
+		path_len := len(position_context.node_path)
+		synthesized := make([]^ast.Node, path_len + 1, context.temp_allocator)
+		copy(synthesized, position_context.node_path[:])
+		synthesized[path_len] = cast(^ast.Node)implicit_selector
+		path = synthesized
+		path_matches = true
+	}
+
+	if path_matches {
+		return resolve_implicit_selector_from_path(ast_context, position_context, path)
+	}
+
+	return {}, false
+}
+
 resolve_implicit_selector :: proc(
 	ast_context: ^AstContext,
 	position_context: ^DocumentPositionContext,
@@ -3875,210 +4291,11 @@ resolve_implicit_selector :: proc(
 	Symbol,
 	bool,
 ) {
-	if position_context.binary != nil {
-		if position_in_node(position_context.binary, position_context.position) {
-			binary := position_context.binary
-			// Resolve the operand that supplies the contextual type for the
-			// implicit selector / untyped compound literal.
-			if _, ok := binary.left.derived.(^ast.Implicit_Selector_Expr); ok {
-				if result, result_ok := resolve_value_type_expression(ast_context, binary.right); result_ok {
-					return result, true
-				}
-			}
-			if _, ok := binary.right.derived.(^ast.Implicit_Selector_Expr); ok {
-				if result, result_ok := resolve_value_type_expression(ast_context, binary.left); result_ok {
-					return result, true
-				}
-			}
-			if result, result_ok := resolve_value_type_expression(ast_context, binary.left); result_ok {
-				return result, true
-			}
-			if result, result_ok := resolve_value_type_expression(ast_context, binary.right); result_ok {
-				return result, true
-			}
-		}
+	result, ok := resolve_implicit_selector_result(ast_context, position_context)
+	if !ok {
+		return {}, false
 	}
-
-	if position_context.call != nil {
-		if call, ok := position_context.call.derived.(^ast.Call_Expr); ok {
-			parameter_index, parameter_ok := find_position_in_call_param(position_context, call^)
-			old := ast_context.resolve_specific_overload
-			ast_context.resolve_specific_overload = true
-			defer {
-				ast_context.resolve_specific_overload = old
-			}
-			if symbol, ok := resolve_type_expression(ast_context, call.expr); ok && parameter_ok {
-				#partial switch v in symbol.value {
-				case SymbolProcedureValue:
-					if len(v.arg_types) <= parameter_index {
-						return {}, false
-					}
-
-					arg := v.arg_types[parameter_index]
-					type := arg.type
-					if type == nil {
-						type = arg.default_value
-					}
-
-					return resolve_type_expression(ast_context, type)
-				case SymbolEnumValue:
-					return symbol, true
-				case SymbolStructValue:
-					if v.poly != nil {
-						if type, ok := get_field_list_type_at_index(v.poly.list, parameter_index); ok {
-							return resolve_type_expression(ast_context, type)
-						}
-					}
-				case SymbolUnionValue:
-					if v.poly != nil {
-						if type, ok := get_field_list_type_at_index(v.poly.list, parameter_index); ok {
-							return resolve_type_expression(ast_context, type)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	if position_context.struct_type != nil {
-		st := position_context.struct_type
-		if position_in_node(st, position_context.position) {
-			if index, ok := find_position_in_field_list(position_context, st.poly_params); ok {
-				if type, ok := get_field_list_type_at_index(st.poly_params.list, index); ok {
-					return resolve_type_expression(ast_context, type)
-				}
-			}
-		}
-	}
-
-	if position_context.union_type != nil {
-		ut := position_context.union_type
-		if position_in_node(ut, position_context.position) {
-			if index, ok := find_position_in_field_list(position_context, ut.poly_params); ok {
-				if type, ok := get_field_list_type_at_index(ut.poly_params.list, index); ok {
-					return resolve_type_expression(ast_context, type)
-				}
-			}
-		}
-	}
-
-	if position_context.assign != nil && len(position_context.assign.lhs) == len(position_context.assign.rhs) {
-		for _, i in position_context.assign.lhs {
-			if position_in_node(position_context.assign.rhs[i], position_context.position) {
-				if symbol, ok := resolve_type_expression(ast_context, position_context.assign.lhs[i]); ok {
-					return symbol, ok
-				}
-			}
-		}
-	}
-
-	if position_context.comp_lit != nil && position_context.parent_comp_lit != nil {
-		if symbol, ok := resolve_comp_literal(ast_context, position_context); ok {
-			return resolve_implicit_selector_comp_literal(ast_context, position_context, symbol)
-		}
-	}
-
-	if position_context.value_decl != nil && position_context.value_decl.type != nil {
-		if symbol, ok := resolve_type_expression(ast_context, position_context.value_decl.type); ok {
-			if !ok {
-				return {}, false
-			}
-			if position_context.parent_comp_lit != nil && position_context.field_value != nil {
-				return resolve_implicit_selector_comp_literal(ast_context, position_context, symbol)
-			}
-		}
-	}
-
-	if position_context.switch_stmt != nil {
-		ast_context.use_locals = true
-		if position_in_node(position_context.switch_stmt.cond, position_context.position) {
-			if symbol, ok := resolve_type_expression(ast_context, position_context.switch_stmt.cond); ok {
-				return symbol, ok
-			}
-		}
-		if body, ok := position_context.switch_stmt.body.derived.(^ast.Block_Stmt); ok {
-			for stmt in body.stmts {
-				if cc, ok := stmt.derived.(^ast.Case_Clause); ok {
-					for item in cc.list {
-						if position_in_node(item, position_context.position) {
-							if symbol, ok := resolve_type_expression(ast_context, position_context.switch_stmt.cond);
-							   ok {
-								return symbol, ok
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	if position_context.index != nil {
-		symbol: Symbol
-		ok := false
-		if position_context.previous_index != nil {
-			symbol, ok = resolve_type_expression(ast_context, position_context.previous_index)
-			if !ok {
-				return {}, false
-			}
-		} else {
-			symbol, ok = resolve_type_expression(ast_context, position_context.index.expr)
-			if !ok {
-				return {}, false
-			}
-		}
-
-		#partial switch value in symbol.value {
-		case SymbolFixedArrayValue:
-			return resolve_type_expression(ast_context, value.len)
-		case SymbolMapValue:
-			return resolve_type_expression(ast_context, value.key)
-		}
-	}
-
-	if position_context.returns != nil && position_context.function != nil {
-		return_index: int
-
-		if position_context.returns.results == nil {
-			return {}, false
-		}
-
-		for result, i in position_context.returns.results {
-			if position_in_node(result, position_context.position) {
-				return_index = i
-				break
-			}
-		}
-
-		if position_context.function.type == nil {
-			return {}, false
-		}
-
-		if position_context.function.type.results == nil {
-			return {}, false
-		}
-
-		if len(position_context.function.type.results.list) > return_index {
-			current_symbol, ok := resolve_type_expression(
-				ast_context,
-				position_context.function.type.results.list[return_index].type,
-			)
-			if !ok {
-				return {}, false
-			}
-			if position_context.parent_comp_lit != nil && position_context.field_value != nil {
-				return resolve_implicit_selector_comp_literal(ast_context, position_context, current_symbol)
-			}
-			return current_symbol, ok
-		}
-	}
-
-	if position_context.value_decl != nil {
-		if symbol, ok := resolve_type_expression(ast_context, position_context.value_decl.type); ok {
-			return symbol, ok
-		}
-	}
-
-	return {}, false
+	return result.symbol, true
 }
 
 resolve_symbol_return :: proc(ast_context: ^AstContext, symbol: Symbol, ok := true) -> (Symbol, bool) {
@@ -4463,6 +4680,7 @@ resolve_location_implicit_selector :: proc(
 
 	set_ast_package_set_scoped(ast_context, ast_context.document_package)
 
+	position_context.implicit_selector_expr = implicit_selector
 	symbol, ok = resolve_implicit_selector(ast_context, position_context)
 	if !ok do return {}, false
 

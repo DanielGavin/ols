@@ -1701,6 +1701,65 @@ add_fixed_array_selector_completions :: proc(
 	}
 }
 
+@(private = "file")
+has_nearer_implicit_selector_context :: proc(
+	position_context: ^DocumentPositionContext,
+	start, end: int,
+) -> bool {
+	span := end - start
+
+	if position_context.call != nil {
+		call_span := position_context.call.end.offset - position_context.call.pos.offset
+		if call_span < span &&
+		   start <= position_context.call.pos.offset &&
+		   position_context.call.end.offset <= end {
+			return true
+		}
+	}
+	if position_context.index != nil {
+		index_span := position_context.index.end.offset - position_context.index.pos.offset
+		if index_span < span &&
+		   start <= position_context.index.pos.offset &&
+		   position_context.index.end.offset <= end {
+			return true
+		}
+	}
+
+	return false
+}
+
+@(private = "file")
+append_implicit_selector_result_completion :: proc(
+	ast_context: ^AstContext,
+	position_context: ^DocumentPositionContext,
+	result: Implicit_Selector_Result,
+	results: ^[dynamic]CompletionResult,
+) -> bool {
+	#partial switch v in result.symbol.value {
+	case SymbolEnumValue:
+		if result.source == .Comp_Lit {
+			for _, i in v.names {
+				item := create_enum_completion_item(position_context, v, i)
+				append(results, CompletionResult{completion_item = item})
+			}
+		} else {
+			append_enum_completion_items(v, ast_context, position_context, results)
+		}
+		return true
+	case SymbolUnionValue:
+		if enum_value, ok := unwrap_super_enum(ast_context, v); ok {
+			append_enum_completion_items(enum_value, ast_context, position_context, results, true)
+			return true
+		}
+	case SymbolBitSetValue:
+		if enum_value, ok := unwrap_bitset(ast_context, result.symbol); ok {
+			append_enum_completion_items(enum_value, ast_context, position_context, results)
+			return true
+		}
+	}
+	return false
+}
+
 get_implicit_completion :: proc(
 	ast_context: ^AstContext,
 	position_context: ^DocumentPositionContext,
@@ -1716,8 +1775,22 @@ get_implicit_completion :: proc(
 
 	set_ast_package_from_symbol_scoped(ast_context, selector)
 
+	if result, ok := resolve_implicit_selector_result(ast_context, position_context); ok {
+		if append_implicit_selector_result_completion(ast_context, position_context, result, results) {
+			return is_incomplete
+		}
+	}
+
+	reset_ast_context(ast_context)
+	set_ast_package_from_symbol_scoped(ast_context, selector)
+
 	//value decl infer a : My_Enum = .*
-	if position_context.value_decl != nil && position_context.value_decl.type != nil {
+	if position_context.value_decl != nil && position_context.value_decl.type != nil &&
+	   !has_nearer_implicit_selector_context(
+		   position_context,
+		   position_context.value_decl.pos.offset,
+		   position_context.value_decl.end.offset,
+	   ) {
 
 		if enum_value, unwrapped_super_enum, is_enum := unwrap_enum(ast_context, position_context.value_decl.type); is_enum {
 			append_enum_completion_items(enum_value, ast_context, position_context, results, unwrapped_super_enum)
@@ -1746,7 +1819,12 @@ get_implicit_completion :: proc(
 	//enum switch infer
 	if position_context.switch_stmt != nil &&
 	   position_context.case_clause != nil &&
-	   position_context.switch_stmt.cond != nil {
+	   position_context.switch_stmt.cond != nil &&
+	   !has_nearer_implicit_selector_context(
+		   position_context,
+		   position_context.switch_stmt.pos.offset,
+		   position_context.switch_stmt.end.offset,
+	   ) {
 		used_enums := make(map[string]struct{}, 5, context.temp_allocator)
 
 		if block, ok := position_context.switch_stmt.body.derived.(^ast.Block_Stmt); ok {
@@ -1801,7 +1879,12 @@ get_implicit_completion :: proc(
 		}
 	}
 
-	if position_context.binary != nil {
+	if position_context.binary != nil &&
+	   !has_nearer_implicit_selector_context(
+		   position_context,
+		   position_context.binary.pos.offset,
+		   position_context.binary.end.offset,
+	   ) {
 		#partial switch position_context.binary.op.kind {
 		case .Cmp_Eq, .Not_Eq, .In, .Not_In, .Lt, .Lt_Eq, .Gt, .Gt_Eq:
 			context_node: ^ast.Expr
@@ -1826,7 +1909,12 @@ get_implicit_completion :: proc(
 		}
 	}
 
-	if position_context.returns != nil && position_context.function != nil {
+	if position_context.returns != nil && position_context.function != nil &&
+	   !has_nearer_implicit_selector_context(
+		   position_context,
+		   position_context.returns.pos.offset,
+		   position_context.returns.end.offset,
+	   ) {
 		return_index: int
 
 		if position_context.returns.results == nil {
@@ -1859,7 +1947,12 @@ get_implicit_completion :: proc(
 		reset_ast_context(ast_context)
 	}
 
-	if position_context.index != nil {
+	if position_context.index != nil &&
+	   !has_nearer_implicit_selector_context(
+		   position_context,
+		   position_context.index.pos.offset,
+		   position_context.index.end.offset,
+	   ) {
 		symbol: Symbol
 		ok := false
 		if position_context.previous_index != nil {

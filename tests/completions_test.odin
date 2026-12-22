@@ -6264,3 +6264,73 @@ completion_directive_proc_tag_context :: proc(t: ^testing.T) {
 	}
 	test.expect_completion_labels(t, &source, "", {"optional_ok"}, {"packed"})
 }
+
+@(test)
+ast_completion_implicit_selector_call_inside_index :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		E :: enum {
+			A,
+		}
+
+		F :: enum {
+			B,
+		}
+
+		a: [E]int
+
+		get_index :: proc(value: F) -> E {
+			return .A
+		}
+
+		main :: proc() {
+			_ = a[get_index(.{*})]
+		}
+		`,
+	}
+	test.expect_completion_docs(t, &source, "", {".B"})
+}
+
+@(test)
+ast_completion_implicit_selector_call_in_binary_comparison :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		E :: enum {
+			A,
+		}
+
+		F :: enum {
+			B,
+		}
+
+		get_value :: proc(value: F) -> E {
+			return .A
+		}
+
+		main :: proc() {
+			e: E
+			_ = e == get_value(.{*})
+		}
+		`,
+	}
+	test.expect_completion_docs(t, &source, "", {".B"})
+}
+
+@(test)
+ast_completion_implicit_selector_index_in_typed_value_decl :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		E :: enum {
+			A,
+		}
+
+		F :: enum {
+			B,
+		}
+
+		a: [E]int
+		x: F = a[.{*}]
+		`,
+	}
+	test.expect_completion_docs(t, &source, "", {".A"})
+}

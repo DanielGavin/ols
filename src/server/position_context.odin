@@ -4,6 +4,7 @@ import "core:log"
 import "core:odin/ast"
 import "core:odin/parser"
 import "core:odin/tokenizer"
+import "core:slice"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -66,6 +67,8 @@ DocumentPositionContext :: struct {
 	type_cast:              ^ast.Type_Cast,
 	call_commas:            []int,
 	directive:              ^ast.Basic_Directive,
+	node_path:              [dynamic]^ast.Node,
+	implicit_selector_path: []^ast.Node,
 }
 
 
@@ -128,6 +131,7 @@ get_document_position_context :: proc(
 	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)
 	position_context.calls = make([dynamic]^ast.Call_Expr, context.temp_allocator)
 	position_context.selector_calls = make([dynamic]^ast.Selector_Call_Expr, context.temp_allocator)
+	position_context.node_path = make([dynamic]^ast.Node, 0, context.temp_allocator)
 
 	absolute_position, ok := common.get_absolute_position(position, document.text)
 
@@ -616,6 +620,9 @@ get_document_position_node :: proc(node: ^ast.Node, position_context: ^DocumentP
 		return
 	}
 
+	append(&position_context.node_path, node)
+	defer pop(&position_context.node_path)
+
 	#partial switch n in node.derived {
 	case ^ast.Bad_Expr:
 	case ^ast.Ident:
@@ -918,6 +925,10 @@ get_document_position_node :: proc(node: ^ast.Node, position_context: ^DocumentP
 	case ^ast.Implicit_Selector_Expr:
 		position_context.implicit = true
 		position_context.implicit_selector_expr = n
+		position_context.implicit_selector_path = slice.clone(
+			position_context.node_path[:],
+			context.temp_allocator,
+		)
 		get_document_position(n.field, position_context)
 	case ^ast.Or_Else_Expr:
 		get_document_position(n.x, position_context)

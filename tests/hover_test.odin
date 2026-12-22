@@ -4674,6 +4674,149 @@ ast_hover_implicit_selector_return :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_hover_implicit_selector_index_in_proc_call_arg :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		E :: enum {
+			A,
+		}
+		a: [E]int
+
+		f :: proc "contextless" (i: int) -> int {
+			return i
+		}
+
+		_ = f(a[.A{*}])
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.E: .A")
+}
+
+@(test)
+ast_hover_implicit_selector_index_in_binary :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		E :: enum {
+			A,
+		}
+
+		a: [E]int
+
+		f :: proc(i: int) -> int {
+			return i
+		}
+
+		main :: proc() {
+			_ = f(a[.A{*} + 1])
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.E: .A")
+}
+
+@(test)
+ast_hover_implicit_selector_call_inside_index :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		E :: enum {
+			A,
+		}
+
+		F :: enum {
+			B,
+		}
+
+		a: [E]int
+
+		get_index :: proc(value: F) -> E {
+			return .A
+		}
+
+		main :: proc() {
+			_ = a[get_index(.B{*})]
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.F: .B")
+}
+
+@(test)
+ast_hover_implicit_selector_call_in_binary :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		E :: enum {
+			A,
+		}
+
+		use_enum :: proc(value: E) -> int {
+			return int(value)
+		}
+
+		main :: proc() {
+			_ = use_enum(.A{*}) + 1
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.E: .A")
+}
+
+@(test)
+ast_hover_implicit_selector_parenthesized_index :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		E :: enum {
+			A,
+		}
+
+		a: [E]int
+
+		f :: proc(i: int) -> int {
+			return i
+		}
+
+		main :: proc() {
+			_ = f(a[(.A{*})])
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.E: .A")
+}
+
+@(test)
+ast_hover_implicit_selector_index_in_typed_assignment :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		E :: enum {
+			A,
+		}
+
+		F :: enum {
+			B,
+		}
+
+		a: [E]int
+		x: F
+
+		main :: proc() {
+			x = a[.A{*}]
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.E: .A")
+}
+
+@(test)
 ast_hover_basic_value_cast_from_package :: proc(t: ^testing.T) {
 	packages := make([dynamic]test.Package, context.temp_allocator)
 
