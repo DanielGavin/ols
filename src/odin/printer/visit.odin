@@ -36,13 +36,6 @@ next_comment_group :: proc(p: ^Printer) {
 }
 
 @(private)
-skip_comments_before_position :: proc(p: ^Printer, pos: tokenizer.Pos) {
-	for comment_before_position(p, pos) {
-		next_comment_group(p)
-	}
-}
-
-@(private)
 text_token :: proc(p: ^Printer, token: tokenizer.Token) -> ^Document {
 	document, _ := visit_comments(p, token.pos)
 	return cons(document, text(token.text))
@@ -1314,6 +1307,40 @@ visit_stmt :: proc(
 		if v.label != nil {
 			document = cons_with_nopl(document, visit_expr(p, v.label))
 		}
+	case ^ast.Asm_Label_Decl:
+		document = cons(document, visit_expr(p, v.label), text(":"))
+	case ^ast.Asm_Instruction:
+		document = cons(document, visit_expr(p, v.name))
+
+		if len(v.operands) > 0 {
+			operands := empty()
+			for operand, i in v.operands {
+				if i == 0 {
+					operands = cons(operands, visit_expr(p, operand))
+				} else {
+					operands = cons(operands, text(","), break_with_space(), visit_expr(p, operand))
+				}
+			}
+			document = cons_with_nopl(document, group(nest(operands)))
+		}
+	case ^ast.Asm_Directive:
+		document = cons(text_token(p, v.token), text(v.name))
+
+		if len(v.operands) > 0 {
+			operands := empty()
+			for operand, i in v.operands {
+				if i == 0 {
+					operands = cons(operands, visit_expr(p, operand))
+				} else {
+					operands = cons(operands, text(","), break_with_space(), visit_expr(p, operand))
+				}
+			}
+			document = cons_with_nopl(document, group(nest(operands)))
+		}
+	case ^ast.Asm_Spec:
+		document = cons(document, visit_asm_spec(p, v))
+	case ^ast.Asm_Clobber:
+		document = cons(document, visit_asm_clobber(p, v))
 	case:
 		log.error(stmt.derived)
 		p.errored_out = true
@@ -1448,6 +1475,335 @@ visit_poly_params :: proc(p: ^Printer, poly_params: ^ast.Field_List) -> ^Documen
 }
 
 @(private)
+find_asm_open_brace_position :: proc(
+	p: ^Printer,
+	v: ^ast.Asm_Template,
+) -> (open_pos: tokenizer.Pos, bracket_end: tokenizer.Pos, has_open: bool, has_bracket: bool) {
+	if v.type == nil {
+		return {}, {}, false, false
+	}
+
+	header_end := v.type.end
+	for spec in v.specs {
+		if spec != nil && spec.end.offset > header_end.offset {
+			header_end = spec.end
+		}
+	}
+	for clobber in v.clobbers {
+		if clobber != nil && clobber.end.offset > header_end.offset {
+			header_end = clobber.end
+		}
+	}
+
+	i := header_end.offset
+	line := header_end.line
+	column := header_end.column
+
+	for i < len(p.src) && i < v.end.offset {
+		c := p.src[i]
+
+		if c == '/' && i + 1 < len(p.src) {
+			next := p.src[i + 1]
+			if next == '/' {
+				i += 2
+				column += 2
+				for i < len(p.src) && p.src[i] != '\n' {
+					i += 1
+					column += 1
+				}
+				continue
+			} else if next == '*' {
+				i += 2
+				column += 2
+				for i + 1 < len(p.src) && !(p.src[i] == '*' && p.src[i + 1] == '/') {
+					if p.src[i] == '\n' {
+						line += 1
+						column = 1
+					} else {
+						column += 1
+					}
+					i += 1
+				}
+				if i + 1 < len(p.src) {
+					i += 2
+					column += 2
+				}
+				continue
+			}
+		}
+
+		if c == '\n' {
+			line += 1
+			column = 1
+		} else if c == '{' {
+			open_pos = tokenizer.Pos{offset = i, line = line, column = column}
+			return open_pos, bracket_end, true, has_bracket
+		} else if c == ']' {
+			bracket_end = tokenizer.Pos{offset = i + 1, line = line, column = column + 1}
+			has_bracket = true
+			column += 1
+		} else {
+			column += 1
+		}
+		i += 1
+	}
+
+	return {}, bracket_end, false, has_bracket
+}
+
+@(private)
+visit_asm_spec :: proc(p: ^Printer, spec: ^ast.Asm_Spec) -> ^Document {
+	document := visit_expr(p, spec.name)
+
+	if spec.tied_name != nil {
+		document = cons(document, text(" ->"), break_with_no_newline(), visit_expr(p, spec.tied_name))
+	}
+
+	if spec.type != nil {
+		colon := text(" :" if p.config.spaces_around_colons else ":")
+		document = cons(document, colon, break_with_no_newline(), visit_expr(p, spec.type))
+	}
+
+	if spec.value != nil {
+		document = cons_with_nopl(
+			document,
+			cons(text("="), break_with_no_newline(), visit_expr(p, spec.value)),
+		)
+	}
+
+	for directive in spec.directives {
+		document = cons_with_nopl(document, visit_expr(p, directive))
+	}
+
+	return document
+}
+
+@(private)
+visit_asm_clobber :: proc(p: ^Printer, clobber: ^ast.Asm_Clobber) -> ^Document {
+	document := cons(text_token(p, clobber.token), text(clobber.name))
+	if clobber.value != nil {
+		document = cons_with_nopl(document, visit_expr(p, clobber.value))
+	}
+	return document
+}
+
+@(private)
+visit_asm_specs :: proc(
+	p: ^Printer,
+	v: ^ast.Asm_Template,
+	bracket_end: tokenizer.Pos,
+	has_bracket: bool,
+) -> ^Document {
+	count := len(v.specs) + len(v.clobbers)
+	if count == 0 {
+		return empty()
+	}
+
+	entries := empty()
+	spec_index := 0
+	clobber_index := 0
+	last_end := v.type != nil ? v.type.end : v.pos
+
+	for entry_index := 0; entry_index < count; entry_index += 1 {
+		take_spec := false
+		if spec_index >= len(v.specs) {
+			take_spec = false
+		} else if clobber_index >= len(v.clobbers) {
+			take_spec = true
+		} else {
+			take_spec = v.specs[spec_index].pos.offset < v.clobbers[clobber_index].pos.offset
+		}
+
+		if take_spec {
+			spec := v.specs[spec_index]
+			spec_index += 1
+			p.source_position = spec.pos
+			entries = cons(entries, visit_asm_spec(p, spec))
+			set_source_position(p, spec.end)
+			if spec.end.offset > last_end.offset {
+				last_end = spec.end
+			}
+		} else {
+			clobber := v.clobbers[clobber_index]
+			clobber_index += 1
+			p.source_position = clobber.pos
+			entries = cons(entries, visit_asm_clobber(p, clobber))
+			set_source_position(p, clobber.end)
+			if clobber.end.offset > last_end.offset {
+				last_end = clobber.end
+			}
+		}
+
+		if entry_index != count - 1 {
+			entries = cons(entries, text(","), break_with_space())
+		} else {
+			entries = cons(entries, if_break(","))
+		}
+	}
+
+	if has_bracket {
+		comment, _ := visit_comments(p, bracket_end)
+		entries = cons(entries, comment)
+		if bracket_end.offset > last_end.offset {
+			last_end = bracket_end
+		}
+	}
+
+	document := group(
+		cons(
+			text("["),
+			nest(cons(break_with(""), entries)),
+			break_with(""),
+			text("]"),
+		),
+	)
+
+	if v.type != nil && contains_comments_in_range(p, v.type.end, last_end) {
+		document = enforce_break(document, Document_Group_Options{id = "asm_specs"})
+	}
+
+	return document
+}
+
+@(private)
+visit_asm_memory_operand :: proc(p: ^Printer, mem: ^ast.Asm_Memory_Operand) -> ^Document {
+	document := empty()
+
+	#partial switch mem.kind {
+	case .Pre:
+		document = cons(document, text("#pre"), break_with_no_newline())
+	case .Post:
+		document = cons(document, text("#post"), break_with_no_newline())
+	}
+
+	document = cons(document, text_token(p, mem.open))
+
+	if mem.segment_override != nil {
+		document = cons(document, visit_expr(p, mem.segment_override), text(":"), break_with_no_newline())
+	}
+
+	if mem.base != nil {
+		document = cons(document, visit_expr(p, mem.base))
+	}
+
+	if mem.index != nil {
+		if mem.index_op.text != "" {
+			document = cons(document, text(" "), text_token(p, mem.index_op), break_with_no_newline())
+		}
+		document = cons(document, visit_expr(p, mem.index))
+
+		if mem.scale != nil {
+			if mem.scale_op.text != "" {
+				document = cons(document, text_token(p, mem.scale_op))
+			}
+			document = cons(document, visit_expr(p, mem.scale))
+		}
+	}
+
+	if mem.disp != nil {
+		if mem.disp_op.text != "" {
+			document = cons(document, text(" "), text_token(p, mem.disp_op), break_with_no_newline())
+		}
+		document = cons(document, visit_expr(p, mem.disp))
+	}
+
+	document = cons(document, text_token(p, mem.close))
+
+	if mem.type != nil {
+		document = cons(document, text(":"), visit_expr(p, mem.type))
+	}
+
+	return document
+}
+
+@(private)
+visit_asm_register_group :: proc(p: ^Printer, register_group: ^ast.Asm_Register_Group) -> ^Document {
+	document := text_token(p, register_group.open)
+
+	if register_group.range_token.text != "" && len(register_group.registers) >= 2 {
+		document = cons(document, visit_expr(p, register_group.registers[0]))
+		document = cons(document, text_token(p, register_group.range_token))
+		document = cons(document, visit_expr(p, register_group.registers[1]))
+	} else {
+		for register, i in register_group.registers {
+			if i > 0 {
+				document = cons(document, text(","), break_with_space())
+			}
+			document = cons(document, visit_expr(p, register))
+		}
+	}
+
+	document = cons(document, text_token(p, register_group.close))
+
+	if register_group.type != nil {
+		document = cons(document, text(":"), visit_expr(p, register_group.type))
+	}
+
+	return document
+}
+
+@(private)
+visit_asm_instructions :: proc(p: ^Printer, instructions: []^ast.Stmt) -> ^Document {
+	document := empty()
+
+	for stmt, i in instructions {
+		last_index := max(0, i - 1)
+		if i != 0 &&
+		   instructions[last_index].end.line == stmt.pos.line &&
+		   stmt.pos.line not_in p.disabled_lines {
+			document = group(cons(document, break_with("; ")))
+		}
+		document = cons(document, visit_stmt(p, stmt, .Generic, false, true))
+	}
+
+	return document
+}
+
+@(private)
+visit_asm_template :: proc(p: ^Printer, v: ^ast.Asm_Template) -> ^Document {
+	document := empty()
+
+	if v.type != nil {
+		document = group(visit_proc_type(p, v.type^, false, false, "asm", true))
+		set_source_position(p, v.type.end)
+	} else {
+		document = text("asm()")
+	}
+
+	has_entries := len(v.specs) > 0 || len(v.clobbers) > 0
+	open_pos, bracket_end, has_open, has_bracket := find_asm_open_brace_position(p, v)
+
+	if has_entries {
+		document = cons_with_nopl(document, visit_asm_specs(p, v, bracket_end, has_bracket))
+	}
+
+	if !has_open {
+		document = cons_with_nopl(document, text("{"))
+		document = cons(document, nest(visit_asm_instructions(p, v.instructions)))
+		document = cons(document, text("}"))
+		return document
+	}
+
+	if has_entries && has_bracket {
+		set_source_position(p, bracket_end)
+	}
+
+	brace_comments := move_line(p, open_pos)
+	document = cons_with_nopl(
+		document,
+		cons(brace_comments, visit_begin_brace(p, open_pos, .Generic)),
+	)
+	set_source_position(p, open_pos)
+
+	body := visit_asm_instructions(p, v.instructions)
+	comment_end, _ := visit_comments(p, tokenizer.Pos{line = v.end.line, offset = v.end.offset})
+	document = cons(document, nest(cons(body, comment_end)))
+	document = cons(document, visit_end_brace(p, v.end))
+
+	return document
+}
+
+@(private)
 visit_expr :: proc(
 	p: ^Printer,
 	expr: ^ast.Expr,
@@ -1469,9 +1825,18 @@ visit_expr :: proc(
 
 	#partial switch v in expr.derived {
 	case ^ast.Asm_Template:
-		// TODO: new `asm` syntax support
-		document = text(p.src[v.pos.offset:v.end.offset])
-		skip_comments_before_position(p, v.end)
+		document = visit_asm_template(p, v)
+	case ^ast.Asm_Register:
+		document = cons(text_token(p, v.token), text(v.name))
+		if v.flag != "" {
+			document = cons(document, text("."), text(v.flag))
+		}
+	case ^ast.Asm_Label:
+		document = cons(text_token(p, v.token), text(v.name))
+	case ^ast.Asm_Memory_Operand:
+		document = visit_asm_memory_operand(p, v)
+	case ^ast.Asm_Register_Group:
+		document = visit_asm_register_group(p, v)
 	case ^ast.Undef:
 		document = text("---")
 	case ^ast.Auto_Cast:
@@ -2253,14 +2618,18 @@ visit_proc_type :: proc(
 	proc_type: ast.Proc_Type,
 	contains_body: bool,
 	contains_where_clauses: bool,
+	keyword := "proc",
+	ignore_calling_convention := false,
 ) -> ^Document {
-	document := text("proc")
+	document := text(keyword)
 
 	explicit_calling := false
 
-	if v, ok := proc_type.calling_convention.(string); ok {
-		explicit_calling = true
-		document = cons_with_nopl(document, text(v))
+	if !ignore_calling_convention {
+		if v, ok := proc_type.calling_convention.(string); ok {
+			explicit_calling = true
+			document = cons_with_nopl(document, text(v))
+		}
 	}
 
 	if explicit_calling {
