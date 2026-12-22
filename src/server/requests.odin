@@ -548,6 +548,11 @@ read_ols_initialize_options :: proc(config: ^common.Config, ols_config: OlsConfi
 	config.enable_fake_method = ols_config.enable_fake_methods.(bool) or_else config.enable_fake_method
 	config.enable_overload_resolution =
 		ols_config.enable_overload_resolution.(bool) or_else config.enable_overload_resolution
+	config.enable_fuzzy_field_search =
+		ols_config.enable_fuzzy_field_search.(bool) or_else config.enable_fuzzy_field_search
+	config.fuzzy_field_search_depth =
+		ols_config.fuzzy_field_search_depth.(int) or_else config.fuzzy_field_search_depth
+	config.fuzzy_field_search_depth = min(max(config.fuzzy_field_search_depth, 0), Max_Fuzzy_Field_Depth)
 
 	// Delete overriding collections.
 	for it in ols_config.collections {
@@ -771,6 +776,8 @@ request_initialize :: proc(
 	config.enable_fade_untaken_when_branches = true
 	config.enable_auto_import = true
 	config.enable_auto_import_skip_hidden_paths = true
+	config.enable_fuzzy_field_search = false
+	config.fuzzy_field_search_depth = Default_Fuzzy_Field_Depth
 
 	read_ols_config :: proc(file: string, config: ^common.Config, uri: common.Uri) -> (ok: bool) {
 		data, err := os.read_entire_file(file, context.temp_allocator)

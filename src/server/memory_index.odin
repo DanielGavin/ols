@@ -52,8 +52,9 @@ score_name :: proc(matchers: []^common.FuzzyMatcher, name: string) -> (f32, bool
 	return score, true
 }
 
-Max_Nested_Field_Depth :: 4
-Max_Field_Type_Resolution_Depth :: 6
+Default_Fuzzy_Field_Depth :: 4
+Max_Fuzzy_Field_Depth :: 8
+Max_Field_Type_Resolution_Depth :: 8
 
 @(private = "file")
 memory_index_resolve_type_alias :: proc(
@@ -140,6 +141,7 @@ traverse_nested_fields :: proc(
 	matchers: []^common.FuzzyMatcher,
 	symbols: ^[dynamic]FuzzyResult,
 	depth: int,
+	max_depth: int,
 	active: ^map[rawptr]struct{},
 ) {
 	#partial switch v in symbol.value {
@@ -178,8 +180,8 @@ traverse_nested_fields :: proc(
 				append(symbols, result)
 			}
 
-			if depth < Max_Nested_Field_Depth && has_field_type {
-				traverse_nested_fields(index, field_type, full_name, matchers, symbols, depth + 1, active)
+			if depth < max_depth && has_field_type {
+				traverse_nested_fields(index, field_type, full_name, matchers, symbols, depth + 1, max_depth, active)
 			}
 		}
 
@@ -218,8 +220,8 @@ traverse_nested_fields :: proc(
 				append(symbols, result)
 			}
 
-			if depth < Max_Nested_Field_Depth && has_field_type {
-				traverse_nested_fields(index, field_type, full_name, matchers, symbols, depth + 1, active)
+			if depth < max_depth && has_field_type {
+				traverse_nested_fields(index, field_type, full_name, matchers, symbols, depth + 1, max_depth, active)
 			}
 		}
 
@@ -248,6 +250,7 @@ memory_index_fuzzy_search :: proc(
 	pkgs: []string,
 	current_file: string,
 	resolve_fields := false,
+	field_depth := Default_Fuzzy_Field_Depth,
 	limit := 0,
 ) -> (
 	[]FuzzyResult,
@@ -273,7 +276,7 @@ memory_index_fuzzy_search :: proc(
 					continue
 				}
 				if resolve_fields {
-					traverse_nested_fields(index, symbol, symbol.name, matchers[:], &symbols, 0, &active)
+					traverse_nested_fields(index, symbol, symbol.name, matchers[:], &symbols, 0, field_depth, &active)
 				}
 				if score, ok := score_name(matchers[:], symbol.name); ok {
 					result := FuzzyResult {

@@ -1291,6 +1291,7 @@ expect_fuzzy_search_symbols :: proc(
 	resolve_fields: bool,
 	expect_names: []string,
 	expect_excluded: []string = nil,
+	field_depth: int = server.Default_Fuzzy_Field_Depth,
 ) {
 	spall.trace(#procedure)
 
@@ -1299,7 +1300,7 @@ expect_fuzzy_search_symbols :: proc(
 
 	current_file :: "test/main.odin"
 	pkgs := []string{pkg}
-	results, ok := server.fuzzy_search(query, pkgs, current_file, resolve_fields, limit = 100)
+	results, ok := server.fuzzy_search(query, pkgs, current_file, resolve_fields, field_depth, limit = 100)
 
 	if !ok {
 		log.error("Failed fuzzy_search")

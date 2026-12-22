@@ -57,6 +57,8 @@ Config :: struct {
 	enable_auto_import_skip_hidden_paths:    bool,
 	enable_add_import_to_bottom:             bool,
 	enable_completion_matching:              bool,
+	enable_fuzzy_field_search:               bool,
+	fuzzy_field_search_depth:                int,
 	enable_document_links:                   bool,
 	enable_comp_lit_signature_help:          bool,
 	enable_comp_lit_signature_help_use_docs: bool,

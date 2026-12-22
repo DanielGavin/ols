@@ -81,7 +81,14 @@ get_workspace_symbols :: proc(query: string) -> (workspace_symbols: []WorkspaceS
 
 	limit :: 100
 	symbols := make([dynamic]WorkspaceSymbol, 0, limit, context.temp_allocator)
-	if results, ok := fuzzy_search(query, cache.pkgs[:], "", resolve_fields = false, limit = limit); ok {
+	if results, ok := fuzzy_search(
+		query,
+		cache.pkgs[:],
+		"",
+		resolve_fields = common.config.enable_fuzzy_field_search,
+		field_depth = common.config.fuzzy_field_search_depth,
+		limit = limit,
+	); ok {
 		for result in results {
 			symbol := WorkspaceSymbol {
 				name = result.symbol.name,

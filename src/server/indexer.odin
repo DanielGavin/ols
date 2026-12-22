@@ -95,6 +95,7 @@ fuzzy_search :: proc(
 	pkgs: []string,
 	current_file: string,
 	resolve_fields := false,
+	field_depth := Default_Fuzzy_Field_Depth,
 	limit := 0,
 ) -> (
 	[]FuzzyResult,
@@ -102,7 +103,7 @@ fuzzy_search :: proc(
 ) {
 	spall.trace(#procedure, fmt.tprint(name, pkgs, current_file))
 
-	results, ok := memory_index_fuzzy_search(&indexer.index, name, pkgs, current_file, resolve_fields, limit = limit)
+	results, ok := memory_index_fuzzy_search(&indexer.index, name, pkgs, current_file, resolve_fields, field_depth, limit = limit)
 	if !ok {
 		return {}, false
 	}

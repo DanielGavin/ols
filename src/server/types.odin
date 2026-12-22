@@ -435,6 +435,8 @@ OlsConfig :: struct {
 	enable_comp_lit_signature_help:          Maybe(bool),
 	enable_comp_lit_signature_help_use_docs: Maybe(bool),
 	enable_completion_matching:              Maybe(bool),
+	enable_fuzzy_field_search:               Maybe(bool),
+	fuzzy_field_search_depth:                Maybe(int),
 	enable_inlay_hints_params:               Maybe(bool),
 	enable_inlay_hints_default_params:       Maybe(bool),
 	enable_inlay_hints_implicit_return:      Maybe(bool),

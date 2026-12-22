@@ -155,6 +155,18 @@
 			"description": "Enable go-to-definition to resolve overloaded procedures from procedure groups based on call arguments.",
 			"default": false
 		},
+		"enable_fuzzy_field_search": {
+			"type": "boolean",
+			"description": "Include nested struct fields in fuzzy search results for workspace symbols and identifier completion.",
+			"default": false
+		},
+		"fuzzy_field_search_depth": {
+			"type": "integer",
+			"minimum": 0,
+			"maximum": 8,
+			"description": "Maximum nested field traversal depth for fuzzy search when `enable_fuzzy_field_search` is enabled.",
+			"default": 4
+		},
 		"enable_document_links": {
 			"type": "boolean",
 			"description": "Follow links when opening documentation.",

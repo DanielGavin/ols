@@ -2148,7 +2148,13 @@ get_identifier_completion :: proc(
 	append(&pkgs, ast_context.document_package)
 	append(&pkgs, "$builtin")
 
-	if fuzzy_results, ok := fuzzy_search(lookup_name, pkgs[:], ast_context.fullpath); ok {
+	if fuzzy_results, ok := fuzzy_search(
+		lookup_name,
+		pkgs[:],
+		ast_context.fullpath,
+		resolve_fields = config.enable_fuzzy_field_search,
+		field_depth = config.fuzzy_field_search_depth,
+	); ok {
 		for r in fuzzy_results {
 			r := r
 			resolve_unresolved_symbol(ast_context, &r.symbol)

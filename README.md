@@ -83,6 +83,10 @@ Options:
 
 - `enable_overload_resolution`: Enable go-to-definition to resolve overloaded procedures from procedure groups based on call arguments.
 
+- `enable_fuzzy_field_search`: Include nested struct fields in fuzzy search results for workspace symbols and identifier completion. _(Disabled by default)_
+
+- `fuzzy_field_search_depth`: Maximum nested field traversal depth for fuzzy search when `enable_fuzzy_field_search` is enabled. Values are clamped to `0`–`8`. _(Defaults to 4)_
+
 - `enable_references`: Turns on finding references for a symbol. _(Enabled by default)_
 
 - `enable_document_highlights`: Turns on highlighting of symbol references in file. _(Enabled by default)_
