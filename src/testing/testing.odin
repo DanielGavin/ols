@@ -1282,3 +1282,73 @@ expect_inlay_hints :: proc(t: ^testing.T, src: ^Source) {
 		}
 	}
 }
+
+expect_fuzzy_search_symbols :: proc(
+	t: ^testing.T,
+	src: ^Source,
+	pkg: string,
+	query: string,
+	resolve_fields: bool,
+	expect_names: []string,
+	expect_excluded: []string = nil,
+) {
+	spall.trace(#procedure)
+
+	setup(src)
+	defer teardown(src)
+
+	current_file :: "test/main.odin"
+	pkgs := []string{pkg}
+	results, ok := server.fuzzy_search(query, pkgs, current_file, resolve_fields, limit = 100)
+
+	if !ok {
+		log.error("Failed fuzzy_search")
+		return
+	}
+
+	missing_expected := make([dynamic]string, context.temp_allocator)
+	loop_expected: for name in expect_names {
+		for result in results {
+			if name == result.symbol.name {
+				continue loop_expected
+			}
+		}
+		append(&missing_expected, name)
+	}
+
+	present_excluded := make([dynamic]string, context.temp_allocator)
+	loop_excluded: for name in expect_excluded {
+		for result in results {
+			if name == result.symbol.name {
+				append(&present_excluded, name)
+				continue loop_excluded
+			}
+		}
+	}
+
+	if len(missing_expected) > 0 || len(present_excluded) > 0 {
+		sb := strings.builder_make(context.temp_allocator)
+		defer log.error(strings.to_string(sb))
+
+		fmt.sbprintln(&sb, "Fuzzy search symbol mismatch.")
+
+		strings.write_string(&sb, "Actual:   [")
+		for result, i in results {
+			if i > 0 {
+				strings.write_string(&sb, ", ")
+			}
+			fmt.sbprintf(&sb, "\"%s\"", result.symbol.name)
+		}
+		strings.write_string(&sb, "]\n")
+
+		if len(missing_expected) > 0 {
+			fmt.sbprintfln(&sb, "Expected: %v", expect_names)
+			fmt.sbprintfln(&sb, "Missing:  %v", missing_expected[:])
+		}
+
+		if len(present_excluded) > 0 {
+			fmt.sbprintfln(&sb, "Excluded: %v", expect_excluded)
+			fmt.sbprintfln(&sb, "Present:  %v", present_excluded[:])
+		}
+	}
+}
