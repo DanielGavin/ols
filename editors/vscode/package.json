@@ -51,7 +51,7 @@
 				"ols.prompt.AskCreateOLS": {
 					"type": "boolean",
 					"default": true,
-					"description": "Ask if it should create an ols.json or ols.jsonc file if it's not in the project."
+					"description": "Ask if it should create an ols.json file if it's not in the project."
 				},
 				"ols.updates.askBeforeDownload": {
 					"type": "boolean",
