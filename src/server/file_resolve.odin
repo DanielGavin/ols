@@ -46,6 +46,21 @@ resolve_entire_file_cancellable :: proc(
 }
 
 @(private = "file")
+setup_file_resolve_context :: proc(
+	document: ^Document,
+	allocator: runtime.Allocator,
+	ast_context: ^AstContext,
+	position_context: ^DocumentPositionContext,
+) -> SymbolAndNodeMap {
+	ast_context^ = make_document_ast_context(document, allocator)
+	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)
+	position_context.node_path = make([dynamic]^ast.Node, 0, context.temp_allocator)
+	get_globals(document.ast, ast_context)
+	ast_context^.current_package = ast_context^.document_package
+	return make(SymbolAndNodeMap, 10000, allocator)
+}
+
+@(private = "file")
 resolve_entire_file_internal :: proc(
 	document: ^Document,
 	should_cancel: ResolveCancelProc,
@@ -67,17 +82,9 @@ resolve_entire_file_internal :: proc(
 	}
 
 	cancelled := false
-	ast_context := make_document_ast_context(document, allocator)
-
+	ast_context: AstContext
 	position_context: DocumentPositionContext
-	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)
-	position_context.node_path = make([dynamic]^ast.Node, 0, context.temp_allocator)
-
-	get_globals(document.ast, &ast_context)
-
-	ast_context.current_package = ast_context.document_package
-
-	symbols = make(SymbolAndNodeMap, 10000, allocator)
+	symbols = setup_file_resolve_context(document, allocator, &ast_context, &position_context)
 
 	for decl in document.ast.decls {
 		resolve_decl(
@@ -111,17 +118,9 @@ resolve_entire_file_for_references :: proc(
 ) -> (symbols: SymbolAndNodeMap) {
 	spall.trace(#procedure, document.fullpath)
 
-	ast_context := make_document_ast_context(document, allocator)
-
+	ast_context: AstContext
 	position_context: DocumentPositionContext
-	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)
-	position_context.node_path = make([dynamic]^ast.Node, 0, context.temp_allocator)
-
-	get_globals(document.ast, &ast_context)
-
-	ast_context.current_package = ast_context.document_package
-
-	symbols = make(SymbolAndNodeMap, 10000, allocator)
+	symbols = setup_file_resolve_context(document, allocator, &ast_context, &position_context)
 
 	for decl in document.ast.decls {
 		resolve_decl(

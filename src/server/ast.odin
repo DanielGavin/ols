@@ -1547,6 +1547,20 @@ repeat :: proc(value: string, count: int, allocator := context.allocator) -> str
 	return strings.repeat(value, count, allocator)
 }
 
+@(private = "file")
+find_comment_index :: proc(comments: []^ast.Comment_Group, start_index, line: int, use_end_line: bool) -> int {
+	lo := max(start_index, 0)
+	if lo >= len(comments) do return -1
+	hi := len(comments)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		comment_line := comments[mid].end.line if use_end_line else comments[mid].pos.line
+		if comment_line < line do lo = mid + 1
+		else do hi = mid
+	}
+	return lo
+}
+
 // Retrives the comment group from the specified line of the file
 // Returns the index where the comment was found
 get_file_comment :: proc(
@@ -1559,20 +1573,9 @@ get_file_comment :: proc(
 	int,
 ) {
 	comments := file.comments
-	start := max(start_index, 0)
-	if start >= len(comments) {
+	lo := find_comment_index(comments[:], start_index, line, false)
+	if lo < 0 {
 		return nil, -1
-	}
-
-	lo := start
-	hi := len(comments)
-	for lo < hi {
-		mid := lo + (hi - lo) / 2
-		if comments[mid].pos.line < line {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
 	}
 
 	for i := lo; i < len(comments) && comments[i].pos.line == line; i += 1 {
@@ -1603,20 +1606,9 @@ get_file_doc :: proc(
 	int,
 ) {
 	comments := file.comments
-	start := max(start_index, 0)
-	if start >= len(comments) {
+	lo := find_comment_index(comments[:], start_index, end_line, true)
+	if lo < 0 {
 		return nil, -1
-	}
-
-	lo := start
-	hi := len(comments)
-	for lo < hi {
-		mid := lo + (hi - lo) / 2
-		if comments[mid].end.line < end_line {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
 	}
 
 	if lo < len(comments) && comments[lo].end.line == end_line {

@@ -2224,6 +2224,53 @@ check_call_expr_cache :: proc(ast_context: ^AstContext, expr: ^ast.Call_Expr) ->
 	return {}, false
 }
 
+@(private = "file")
+resolve_location_type_dispatch :: proc(ast_context: ^AstContext, expr: ^ast.Expr, resolve_ident_as_value: bool, allow_value_exprs := false) -> (Symbol, bool, bool) {
+	if expr == nil do return {}, false, false
+	#partial switch n in expr.derived {
+	case ^ast.Ident:
+		if resolve_ident_as_value {
+			return resolve_location_identifier(ast_context, n^), true
+		}
+		if _, is_keyword := keyword_map[n.name]; is_keyword {
+			return {}, true, true
+		}
+		return resolve_location_type_identifier(ast_context, n^), true
+	case ^ast.Basic_Lit:
+		return {}, true, true
+	case ^ast.Array_Type:
+		return resolve_location_type_expression(ast_context, n.elem), true
+	case ^ast.Dynamic_Array_Type:
+		return resolve_location_type_expression(ast_context, n.elem), true
+	case ^ast.Fixed_Capacity_Dynamic_Array_Type:
+		return resolve_location_type_expression(ast_context, n.elem), true
+	case ^ast.Pointer_Type:
+		return resolve_location_type_expression(ast_context, n.elem), true
+	case ^ast.Multi_Pointer_Type:
+		return resolve_location_type_expression(ast_context, n.elem), true
+	case ^ast.Matrix_Type:
+		return resolve_location_type_expression(ast_context, n.elem), true
+	case ^ast.Map_Type:
+		if symbol, ok := resolve_location_type_expression(ast_context, n.value); ok {
+			return symbol, true, true
+		}
+		return resolve_location_type_expression(ast_context, n.key), true
+	case ^ast.Comp_Lit:
+		return resolve_location_type_expression(ast_context, n.type), true
+	}
+	if allow_value_exprs {
+		#partial switch n in expr.derived {
+		case ^ast.Selector_Expr:
+			return resolve_selector_expression(ast_context, n), true
+		case ^ast.Unary_Expr:
+			return resolve_location_type_expression(ast_context, n.expr), true
+		case ^ast.Type_Cast:
+			return resolve_location_type_expression(ast_context, n.type), true
+		}
+	}
+	return {}, false, false
+}
+
 // Resolves the location of the underlying type of the expression
 resolve_location_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Expr) -> (Symbol, bool) {
 	if node == nil {
@@ -2242,33 +2289,8 @@ resolve_location_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Ex
 	}
 	defer delete_key(&ast_context.recursion_map, node)
 
-	#partial switch n in node.derived {
-	case ^ast.Ident:
-		if _, ok := keyword_map[n.name]; ok {
-			return {}, true
-		}
-		return resolve_location_type_identifier(ast_context, n^)
-	case ^ast.Basic_Lit:
-		return {}, true
-	case ^ast.Array_Type:
-		return resolve_location_type_expression(ast_context, n.elem)
-	case ^ast.Dynamic_Array_Type:
-		return resolve_location_type_expression(ast_context, n.elem)
-	case ^ast.Fixed_Capacity_Dynamic_Array_Type:
-		return resolve_location_type_expression(ast_context, n.elem)
-	case ^ast.Pointer_Type:
-		return resolve_location_type_expression(ast_context, n.elem)
-	case ^ast.Multi_Pointer_Type:
-		return resolve_location_type_expression(ast_context, n.elem)
-	case ^ast.Matrix_Type:
-		return resolve_location_type_expression(ast_context, n.elem)
-	case ^ast.Map_Type:
-		if symbol, ok := resolve_location_type_expression(ast_context, n.value); ok {
-			return symbol, ok
-		}
-		return resolve_location_type_expression(ast_context, n.key)
-	case ^ast.Comp_Lit:
-		return resolve_location_type_expression(ast_context, n.type)
+	if symbol, ok, handled := resolve_location_type_dispatch(ast_context, node, false); handled {
+		return symbol, ok
 	}
 	return resolve_type_expression(ast_context, node)
 }
@@ -4392,36 +4414,8 @@ resolve_unresolved_symbol :: proc(ast_context: ^AstContext, symbol: ^Symbol) -> 
 // Resolves the location of the underlying type of the identifier
 resolve_location_type_identifier :: proc(ast_context: ^AstContext, node: ast.Ident) -> (Symbol, bool) {
 	if local, ok := get_local(ast_context^, node); ok {
-		#partial switch n in local.rhs.derived {
-		case ^ast.Ident:
-			return resolve_location_identifier(ast_context, n^)
-		case ^ast.Basic_Lit:
-			return {}, true
-		case ^ast.Array_Type:
-			return resolve_location_type_expression(ast_context, n.elem)
-		case ^ast.Dynamic_Array_Type:
-			return resolve_location_type_expression(ast_context, n.elem)
-		case ^ast.Fixed_Capacity_Dynamic_Array_Type:
-			return resolve_location_type_expression(ast_context, n.elem)
-		case ^ast.Pointer_Type:
-			return resolve_location_type_expression(ast_context, n.elem)
-		case ^ast.Multi_Pointer_Type:
-			return resolve_location_type_expression(ast_context, n.elem)
-		case ^ast.Matrix_Type:
-			return resolve_location_type_expression(ast_context, n.elem)
-		case ^ast.Map_Type:
-			if symbol, ok := resolve_location_type_expression(ast_context, n.value); ok {
-				return symbol, ok
-			}
-			return resolve_location_type_expression(ast_context, n.key)
-		case ^ast.Comp_Lit:
-			return resolve_location_type_expression(ast_context, n.type)
-		case ^ast.Selector_Expr:
-			return resolve_selector_expression(ast_context, n)
-		case ^ast.Unary_Expr:
-			return resolve_location_type_expression(ast_context, n.expr)
-		case ^ast.Type_Cast:
-			return resolve_location_type_expression(ast_context, n.type)
+		if symbol, ok, handled := resolve_location_type_dispatch(ast_context, local.rhs, true, true); handled {
+			return symbol, ok
 		}
 	} else if global, ok := ast_context.globals[node.name]; ok {
 		// Ideally we'd have a way to extract the full symbol of a global, but for now

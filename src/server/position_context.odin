@@ -186,6 +186,25 @@ get_document_position_context :: proc(
 	return position_context, true
 }
 
+@(private = "file")
+init_position_parser :: proc(
+	p: ^parser.Parser,
+	position_context: ^DocumentPositionContext,
+	position: common.Position,
+	src: string,
+	line_offset, begin_offset: int,
+) {
+	tokenizer.init(&p.tok, src, position_context.file.fullpath, common.parser_warning_handler)
+	p.tok.ch = ' '
+	p.tok.line_count = position.line + 1
+	p.tok.line_offset = line_offset
+	p.tok.offset = begin_offset
+	p.tok.read_offset = begin_offset
+	tokenizer.advance_rune(&p.tok)
+	if p.tok.ch == utf8.RUNE_BOM do tokenizer.advance_rune(&p.tok)
+	parser.advance_token(p)
+}
+
 //terrible fallback code
 fallback_position_context_completion :: proc(
 	document: ^Document,
@@ -330,21 +349,7 @@ fallback_position_context_completion :: proc(
 		file  = &position_context.file,
 	}
 
-	tokenizer.init(&p.tok, str, position_context.file.fullpath, common.parser_warning_handler)
-
-	p.tok.ch = ' '
-	p.tok.line_count = position.line + 1
-	p.tok.line_offset = line_offset
-	p.tok.offset = begin_offset
-	p.tok.read_offset = begin_offset
-
-	tokenizer.advance_rune(&p.tok)
-
-	if p.tok.ch == utf8.RUNE_BOM {
-		tokenizer.advance_rune(&p.tok)
-	}
-
-	parser.advance_token(&p)
+	init_position_parser(&p, position_context, position, str, line_offset, begin_offset)
 
 	context.allocator = context.temp_allocator
 
@@ -374,26 +379,7 @@ fallback_position_context_completion :: proc(
 			return
 		}
 
-		tokenizer.init(
-			&p.tok,
-			position_context.file.src[0:last_dot],
-			position_context.file.fullpath,
-			common.parser_warning_handler,
-		)
-
-		p.tok.ch = ' '
-		p.tok.line_count = position.line + 1
-		p.tok.line_offset = line_offset
-		p.tok.offset = begin_offset
-		p.tok.read_offset = begin_offset
-
-		tokenizer.advance_rune(&p.tok)
-
-		if p.tok.ch == utf8.RUNE_BOM {
-			tokenizer.advance_rune(&p.tok)
-		}
-
-		parser.advance_token(&p)
+		init_position_parser(&p, position_context, position, position_context.file.src[0:last_dot], line_offset, begin_offset)
 
 		e := parser.parse_expr(&p, true)
 
