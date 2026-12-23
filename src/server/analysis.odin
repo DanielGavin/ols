@@ -511,205 +511,140 @@ is_symbol_same_typed :: proc(ast_context: ^AstContext, a, b: Symbol, flags: ast.
 		return a.name == b.name && a.pkg == b.pkg
 	case SymbolSliceValue:
 		b_value := b.value.(SymbolSliceValue)
-
-		a_symbol: Symbol
-		b_symbol: Symbol
-		ok: bool
-
-		set_ast_package_from_symbol_scoped(ast_context, a)
-
-		a_symbol, ok = resolve_type_expression(ast_context, a_value.expr)
-
-		if !ok {
+		a_symbol, b_symbol, pair_ok := resolve_symbol_type_pair(
+			ast_context,
+			a,
+			b,
+			a_value.expr,
+			b_value.expr,
+		)
+		if !pair_ok {
 			return false
 		}
-
-		set_ast_package_from_symbol_scoped(ast_context, b)
-
-		b_symbol, ok = resolve_type_expression(ast_context, b_value.expr)
-
-		if !ok {
-			return false
-		}
-
 		a_is_soa := .Soa in a_symbol.flags
-		b_is_soa := .Soa in a_symbol.flags
-
+		b_is_soa := .Soa in b_symbol.flags
 		return is_symbol_same_typed(ast_context, a_symbol, b_symbol) && a_is_soa == b_is_soa
 	case SymbolFixedArrayValue:
 		b_value := b.value.(SymbolFixedArrayValue)
 		if !are_same_size(ast_context, a_value.len, b_value.len) {
 			return false
 		}
-
-		a_symbol: Symbol
-		b_symbol: Symbol
-		ok: bool
-
-		set_ast_package_from_symbol_scoped(ast_context, a)
-
-		a_symbol, ok = resolve_type_expression(ast_context, a_value.expr)
-
-		if !ok {
+		a_symbol, b_symbol, pair_ok := resolve_symbol_type_pair(
+			ast_context,
+			a,
+			b,
+			a_value.expr,
+			b_value.expr,
+		)
+		if !pair_ok {
 			return false
 		}
-
-		set_ast_package_from_symbol_scoped(ast_context, b)
-
-		b_symbol, ok = resolve_type_expression(ast_context, b_value.expr)
-
-		if !ok {
-			return false
-		}
-
 		return is_symbol_same_typed(ast_context, a_symbol, b_symbol)
 	case SymbolMultiPointerValue:
 		b_value := b.value.(SymbolMultiPointerValue)
-
-		a_symbol: Symbol
-		b_symbol: Symbol
-		ok: bool
-
-		set_ast_package_from_symbol_scoped(ast_context, a)
-
-		a_symbol, ok = resolve_type_expression(ast_context, a_value.expr)
-
-		if !ok {
+		a_symbol, b_symbol, pair_ok := resolve_symbol_type_pair(
+			ast_context,
+			a,
+			b,
+			a_value.expr,
+			b_value.expr,
+		)
+		if !pair_ok {
 			return false
 		}
-
-		set_ast_package_from_symbol_scoped(ast_context, b)
-
-		b_symbol, ok = resolve_type_expression(ast_context, b_value.expr)
-
-		if !ok {
-			return false
-		}
-
 		return is_symbol_same_typed(ast_context, a_symbol, b_symbol)
 	case SymbolDynamicArrayValue:
 		b_value := b.value.(SymbolDynamicArrayValue)
-
-		a_symbol: Symbol
-		b_symbol: Symbol
-		ok: bool
-
-		set_ast_package_from_symbol_scoped(ast_context, a)
-
-		a_symbol, ok = resolve_type_expression(ast_context, a_value.expr)
-
-		if !ok {
+		a_symbol, b_symbol, pair_ok := resolve_symbol_type_pair(
+			ast_context,
+			a,
+			b,
+			a_value.expr,
+			b_value.expr,
+		)
+		if !pair_ok {
 			return false
 		}
-
-		set_ast_package_from_symbol_scoped(ast_context, b)
-
-		b_symbol, ok = resolve_type_expression(ast_context, b_value.expr)
-
-		if !ok {
-			return false
-		}
-
 		a_is_soa := .Soa in a_symbol.flags
-		b_is_soa := .Soa in a_symbol.flags
-
+		b_is_soa := .Soa in b_symbol.flags
 		if a_is_soa != b_is_soa {
 			return false
 		}
 
 		a_is_fix_cap := a_value.cap != nil
 		b_is_fix_cap := b_value.cap != nil
-
 		if a_is_fix_cap != b_is_fix_cap {
 			return false
 		}
-
 		if !a_is_fix_cap {
 			return is_symbol_same_typed(ast_context, a_symbol, b_symbol)
 		}
-
 		return are_same_size(ast_context, a_value.cap, b_value.cap)
-
 	case SymbolMapValue:
 		b_value := b.value.(SymbolMapValue)
-
-		a_key_symbol: Symbol
-		b_key_symbol: Symbol
-		a_value_symbol: Symbol
-		b_value_symbol: Symbol
-		ok: bool
-
-		set_ast_package_from_symbol_scoped(ast_context, a)
-
-		a_key_symbol, ok = resolve_type_expression(ast_context, a_value.key)
-
-		if !ok {
-			return false
-		}
-
-		set_ast_package_from_symbol_scoped(ast_context, b)
-
-		b_key_symbol, ok = resolve_type_expression(ast_context, b_value.key)
-
-		if !ok {
-			return false
-		}
-
-		set_ast_package_from_symbol_scoped(ast_context, a)
-
-
-		a_value_symbol, ok = resolve_type_expression(ast_context, a_value.value)
-
-		if !ok {
-			return false
-		}
-
-		set_ast_package_from_symbol_scoped(ast_context, b)
-
-		b_value_symbol, ok = resolve_type_expression(ast_context, b_value.value)
-
-		if !ok {
-			return false
-		}
-
-		return(
-			is_symbol_same_typed(ast_context, a_key_symbol, b_key_symbol) &&
-			is_symbol_same_typed(ast_context, a_value_symbol, b_value_symbol) \
+		a_key_symbol, b_key_symbol, key_ok := resolve_symbol_type_pair(
+			ast_context,
+			a,
+			b,
+			a_value.key,
+			b_value.key,
 		)
+		if !key_ok {
+			return false
+		}
+		a_value_symbol, b_value_symbol, value_ok := resolve_symbol_type_pair(
+			ast_context,
+			a,
+			b,
+			a_value.value,
+			b_value.value,
+		)
+		if !value_ok {
+			return false
+		}
+		return is_symbol_same_typed(ast_context, a_key_symbol, b_key_symbol) &&
+		       is_symbol_same_typed(ast_context, a_value_symbol, b_value_symbol)
 	case SymbolMatrixValue:
 		b_value := b.value.(SymbolMatrixValue)
 		if !are_same_size(ast_context, a_value.x, b_value.x) {
 			return false
 		}
-
 		if !are_same_size(ast_context, a_value.y, b_value.y) {
 			return false
 		}
-
-		a_symbol: Symbol
-		b_symbol: Symbol
-		ok: bool
-
-		set_ast_package_from_symbol_scoped(ast_context, a)
-
-		a_symbol, ok = resolve_type_expression(ast_context, a_value.expr)
-
-		if !ok {
+		a_symbol, b_symbol, pair_ok := resolve_symbol_type_pair(
+			ast_context,
+			a,
+			b,
+			a_value.expr,
+			b_value.expr,
+		)
+		if !pair_ok {
 			return false
 		}
-
-		set_ast_package_from_symbol_scoped(ast_context, b)
-
-		b_symbol, ok = resolve_type_expression(ast_context, b_value.expr)
-
-		if !ok {
-			return false
-		}
-
 		return is_symbol_same_typed(ast_context, a_symbol, b_symbol)
 	}
 
 	return false
+}
+
+@(private = "file")
+resolve_symbol_type_pair :: proc(
+	ast_context: ^AstContext,
+	a, b: Symbol,
+	a_expr, b_expr: ^ast.Expr,
+) -> (
+	a_symbol, b_symbol: Symbol,
+	ok: bool,
+) {
+	set_ast_package_from_symbol_scoped(ast_context, a)
+	a_symbol, ok = resolve_type_expression(ast_context, a_expr)
+	if !ok {
+		return
+	}
+	set_ast_package_from_symbol_scoped(ast_context, b)
+	b_symbol, ok = resolve_type_expression(ast_context, b_expr)
+	return
 }
 
 are_same_size :: proc(ast_context: ^AstContext, a, b: ^ast.Expr) -> bool {
@@ -2562,7 +2497,7 @@ internal_resolve_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Ex
 		return true
 	case ^ast.Ternary_If_Expr:
 		ok = internal_resolve_type_expression(ast_context, v.x, out)
-		if _, is_untyped := out.value.(SymbolUntypedValue); !ok || is_untyped {
+		if !ok || symbol_is_untyped(out^) {
 			ok = internal_resolve_type_expression(ast_context, v.y, out)
 			return ok
 		}
@@ -3883,15 +3818,6 @@ path_node_is :: proc(node: ^ast.Node, expr: ^ast.Expr) -> bool {
 }
 
 @(private = "file")
-is_untyped_value_symbol :: proc(symbol: Symbol) -> bool {
-	#partial switch _ in symbol.value {
-	case SymbolUntypedValue:
-		return true
-	}
-	return false
-}
-
-@(private = "file")
 resolve_implicit_selector_call_arg_hint :: proc(
 	ast_context: ^AstContext,
 	call: ^ast.Call_Expr,
@@ -4182,7 +4108,7 @@ resolve_implicit_selector_from_path :: proc(
 			if is_left || is_right {
 				other := n.right if is_left else n.left
 				other_symbol, other_ok := resolve_value_type_expression(ast_context, other)
-				other_typed := other_ok && !is_untyped_value_symbol(other_symbol)
+				other_typed := other_ok && !symbol_is_untyped(other_symbol)
 
 				#partial switch n.op.kind {
 				case .Cmp_Eq, .Not_Eq:
@@ -4972,38 +4898,6 @@ resolve_first_symbol_from_binary_expression :: proc(
 	return {}, false
 }
 
-@(private = "file")
-resolve_binary_operand_type :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> (Symbol, bool) {
-	#partial switch v in expr.derived {
-	case ^ast.Call_Expr:
-		if symbol, ok := resolve_type_expression(ast_context, v); ok {
-			if _, is_proc := symbol.value.(SymbolProcedureValue); is_proc {
-				return_types := get_proc_return_types(ast_context, symbol, v, true)
-				if len(return_types) > 0 {
-					return resolve_type_expression(ast_context, return_types[0])
-				}
-				return {}, false
-			}
-			return symbol, true
-		}
-		return {}, false
-	case ^ast.Selector_Call_Expr:
-		if symbol, ok := resolve_type_expression(ast_context, v); ok {
-			if _, is_proc := symbol.value.(SymbolProcedureValue); is_proc {
-				return_types := get_proc_return_types(ast_context, symbol, v.call, true)
-				if len(return_types) > 0 {
-					return resolve_type_expression(ast_context, return_types[0])
-				}
-				return {}, false
-			}
-			return symbol, true
-		}
-		return {}, false
-	}
-
-	return resolve_type_expression(ast_context, expr)
-}
-
 resolve_binary_expression :: proc(ast_context: ^AstContext, binary: ^ast.Binary_Expr) -> (Symbol, bool) {
 	if binary.left == nil || binary.right == nil {
 		return {}, false
@@ -5028,14 +4922,14 @@ resolve_binary_expression :: proc(ast_context: ^AstContext, binary: ^ast.Binary_
 		symbol_a, ok_a = resolve_binary_expression(ast_context, expr)
 	} else {
 		ast_context.use_locals = true
-		symbol_a, ok_a = resolve_binary_operand_type(ast_context, binary.left)
+		symbol_a, ok_a = resolve_operand_type(ast_context, binary.left)
 	}
 
 	if expr, ok := binary.right.derived.(^ast.Binary_Expr); ok {
 		symbol_b, ok_b = resolve_binary_expression(ast_context, expr)
 	} else {
 		ast_context.use_locals = true
-		symbol_b, ok_b = resolve_binary_operand_type(ast_context, binary.right)
+		symbol_b, ok_b = resolve_operand_type(ast_context, binary.right)
 	}
 
 	if symbol, ok := symbol_a.value.(SymbolProcedureValue); ok && len(symbol.return_types) > 0 {
@@ -5636,31 +5530,21 @@ make_symbol_enum_from_ast :: proc(
 }
 
 get_enum_field_name_range_value :: proc(n: ^ast.Expr, document_text: string) -> (string, common.Range, ^ast.Expr) {
-	if ident, ok := n.derived.(^ast.Ident); ok {
-		return ident.name, common.get_token_range(ident, document_text), nil
+	name, ident, value, ok := enum_field_parts(n)
+	if !ok || ident == nil {
+		return "", {}, nil
 	}
-	if field, ok := n.derived.(^ast.Field_Value); ok {
-		if ident, ok := field.field.derived.(^ast.Ident); ok {
-			return ident.name, common.get_token_range(ident, document_text), field.value
-		} else if binary, ok := field.field.derived.(^ast.Binary_Expr); ok {
-			return binary.left.derived.(^ast.Ident).name, common.get_token_range(binary, document_text), binary.right
+	if field_value, is_field_value := n.derived.(^ast.Field_Value); is_field_value {
+		if binary, is_binary := field_value.field.derived.(^ast.Binary_Expr); is_binary {
+			return name, common.get_token_range(binary, document_text), value
 		}
 	}
-	return "", {}, nil
+	return name, common.get_token_range(ident, document_text), value
 }
 
 get_enum_field_name :: proc(n: ^ast.Expr) -> ^ast.Ident {
-	if ident, ok := n.derived.(^ast.Ident); ok {
-		return ident
-	}
-	if field, ok := n.derived.(^ast.Field_Value); ok {
-		if ident, ok := field.field.derived.(^ast.Ident); ok {
-			return ident
-		} else if binary, ok := field.field.derived.(^ast.Binary_Expr); ok {
-			return binary.left.derived.(^ast.Ident)
-		}
-	}
-	return nil
+	_, ident, _, _ := enum_field_parts(n)
+	return ident
 }
 
 make_symbol_bitset_from_ast :: proc(

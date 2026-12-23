@@ -258,6 +258,29 @@ Symbol :: struct {
 	value_expr:  ^ast.Expr,
 }
 
+@(private = "package")
+symbol_is_untyped :: proc(symbol: Symbol) -> bool {
+	#partial switch _ in symbol.value {
+	case SymbolUntypedValue:
+		return true
+	}
+	return false
+}
+
+@(private = "package")
+symbol_is_compound :: proc(symbol: Symbol) -> bool {
+	#partial switch _ in symbol.value {
+	case SymbolSliceValue,
+	     SymbolFixedArrayValue,
+	     SymbolDynamicArrayValue,
+	     SymbolMapValue,
+	     SymbolMultiPointerValue,
+	     SymbolMatrixValue:
+		return true
+	}
+	return false
+}
+
 SymbolType :: enum {
 	Function      = 3,
 	Field         = 5,

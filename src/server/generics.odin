@@ -2,6 +2,7 @@ package server
 
 import "core:strings"
 import "core:odin/ast"
+import "core:odin/tokenizer"
 
 import "src:common"
 import "src:spall"
@@ -122,9 +123,9 @@ build_poly_source_expr :: proc(
 
 	if call_symbol.type_expr != nil {
 		expr, _, _ = unwrap_pointer_expr(call_symbol.type_expr)
-	} else if _, ok := call_symbol.value.(SymbolUntypedValue); ok {
+	} else if symbol_is_untyped(call_symbol) {
 		expr = symbol_to_expr(call_symbol, call_node.pos.file)
-	} else if is_compound_symbol_value(call_symbol.value) {
+	} else if symbol_is_compound(call_symbol) {
 		expr = symbol_to_expr(call_symbol, call_node.pos.file)
 	} else if .Anonymous in call_symbol.flags {
 		expr = call_node
@@ -211,19 +212,6 @@ resolve_poly :: proc(
 	}
 
 	return true
-}
-
-is_compound_symbol_value :: proc(value: SymbolValue) -> bool {
-	#partial switch v in value {
-	case SymbolSliceValue,
-	     SymbolFixedArrayValue,
-	     SymbolDynamicArrayValue,
-	     SymbolMapValue,
-	     SymbolMultiPointerValue,
-	     SymbolMatrixValue:
-		return true
-	}
-	return false
 }
 
 resolve_poly_specialization :: proc(
@@ -612,6 +600,28 @@ get_poly_map :: proc(node: ^ast.Node, poly_map: ^map[string]^ast.Expr) -> (^ast.
 	return nil, false
 }
 
+@(private = "file")
+replace_poly_expr :: proc(expr: ^ast.Expr, poly_map: ^map[string]^ast.Expr) -> ^ast.Expr {
+	if replacement, ok := get_poly_map(expr, poly_map); ok {
+		return replacement
+	}
+	return expr
+}
+
+@(private = "file")
+replace_poly_field :: proc(
+	value: ^^ast.Expr,
+	pos: ^tokenizer.Pos,
+	end: ^tokenizer.Pos,
+	poly_map: ^map[string]^ast.Expr,
+) {
+	if replacement, ok := get_poly_map(value^, poly_map); ok {
+		value^ = replacement
+		pos.file = replacement.pos.file
+		end.file = replacement.end.file
+	}
+}
+
 find_and_replace_poly_type :: proc(expr: ^ast.Expr, poly_map: ^map[string]^ast.Expr) {
 	visit_function :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
 		if node == nil {
@@ -622,160 +632,63 @@ find_and_replace_poly_type :: proc(expr: ^ast.Expr, poly_map: ^map[string]^ast.E
 
 		#partial switch v in node.derived {
 		case ^ast.Comp_Lit:
-			if expr, ok := get_poly_map(v.type, poly_map); ok {
-				v.type = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.type, &v.pos, &v.end, poly_map)
 		case ^ast.Matrix_Type:
-			if expr, ok := get_poly_map(v.elem, poly_map); ok {
-				v.elem = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
-			if expr, ok := get_poly_map(v.column_count, poly_map); ok {
-				v.column_count = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
-			if expr, ok := get_poly_map(v.row_count, poly_map); ok {
-				v.row_count = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.elem, &v.pos, &v.end, poly_map)
+			replace_poly_field(&v.column_count, &v.pos, &v.end, poly_map)
+			replace_poly_field(&v.row_count, &v.pos, &v.end, poly_map)
 		case ^ast.Dynamic_Array_Type:
-			if expr, ok := get_poly_map(v.elem, poly_map); ok {
-				v.elem = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.elem, &v.pos, &v.end, poly_map)
 		case ^ast.Array_Type:
-			if expr, ok := get_poly_map(v.elem, poly_map); ok {
-				v.elem = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
-			if expr, ok := get_poly_map(v.len, poly_map); ok {
-				v.len = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.elem, &v.pos, &v.end, poly_map)
+			replace_poly_field(&v.len, &v.pos, &v.end, poly_map)
 		case ^ast.Multi_Pointer_Type:
-			if expr, ok := get_poly_map(v.elem, poly_map); ok {
-				v.elem = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.elem, &v.pos, &v.end, poly_map)
 		case ^ast.Pointer_Type:
-			if expr, ok := get_poly_map(v.elem, poly_map); ok {
-				v.elem = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.elem, &v.pos, &v.end, poly_map)
 		case ^ast.Proc_Type:
 			if v.params != nil {
 				for param in v.params.list {
-					if expr, ok := get_poly_map(param.type, poly_map); ok {
-						param.type = expr
-						param.pos.file = expr.pos.file
-						param.end.file = expr.end.file
-					}
+					replace_poly_field(&param.type, &param.pos, &param.end, poly_map)
 				}
 			}
-
 			if v.results != nil {
 				for result in v.results.list {
-					if expr, ok := get_poly_map(result.type, poly_map); ok {
-						result.type = expr
-						result.pos.file = expr.pos.file
-						result.end.file = expr.end.file
-					}
+					replace_poly_field(&result.type, &result.pos, &result.end, poly_map)
 				}
 			}
 		case ^ast.Ellipsis:
-			if expr, ok := get_poly_map(v.expr, poly_map); ok {
-				v.expr = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.expr, &v.pos, &v.end, poly_map)
 		case ^ast.Map_Type:
-			if expr, ok := get_poly_map(v.key, poly_map); ok {
-				v.key = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
-			if expr, ok := get_poly_map(v.value, poly_map); ok {
-				v.value = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.key, &v.pos, &v.end, poly_map)
+			replace_poly_field(&v.value, &v.pos, &v.end, poly_map)
 		case ^ast.Fixed_Capacity_Dynamic_Array_Type:
-			if expr, ok := get_poly_map(v.elem, poly_map); ok {
-				v.elem = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
-			if expr, ok := get_poly_map(v.capacity, poly_map); ok {
-				v.capacity = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.elem, &v.pos, &v.end, poly_map)
+			replace_poly_field(&v.capacity, &v.pos, &v.end, poly_map)
 		case ^ast.Bit_Set_Type:
-			if expr, ok := get_poly_map(v.elem, poly_map); ok {
-				v.elem = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
-			if expr, ok := get_poly_map(v.underlying, poly_map); ok {
-				v.underlying = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.elem, &v.pos, &v.end, poly_map)
+			replace_poly_field(&v.underlying, &v.pos, &v.end, poly_map)
 		case ^ast.Bit_Field_Type:
-			if expr, ok := get_poly_map(v.backing_type, poly_map); ok {
-				v.backing_type = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.backing_type, &v.pos, &v.end, poly_map)
 			for &field in v.fields {
-				if expr, ok := get_poly_map(field.type, poly_map); ok {
-					field.type = expr
-					field.pos.file = expr.pos.file
-					field.end.file = expr.end.file
-				}
-				if expr, ok := get_poly_map(field.bit_size, poly_map); ok {
-					field.bit_size = expr
-					field.pos.file = expr.pos.file
-					field.end.file = expr.end.file
-				}
+				replace_poly_field(&field.type, &field.pos, &field.end, poly_map)
+				replace_poly_field(&field.bit_size, &field.pos, &field.end, poly_map)
 			}
 		case ^ast.Struct_Type:
 			if v.fields != nil {
 				for &field in v.fields.list {
-					if expr, ok := get_poly_map(field.type, poly_map); ok {
-						field.type = expr
-						field.pos.file = expr.pos.file
-						field.end.file = expr.end.file
-					}
+					replace_poly_field(&field.type, &field.pos, &field.end, poly_map)
 				}
 			}
 		case ^ast.Union_Type:
 			for &variant in v.variants {
-				if expr, ok := get_poly_map(variant, poly_map); ok {
-					variant = expr
-				}
+				variant = replace_poly_expr(variant, poly_map)
 			}
 		case ^ast.Typeid_Type:
-			if expr, ok := get_poly_map(v.specialization, poly_map); ok {
-				v.specialization = expr
-				v.pos.file = expr.pos.file
-				v.end.file = expr.end.file
-			}
+			replace_poly_field(&v.specialization, &v.pos, &v.end, poly_map)
 		case ^ast.Call_Expr:
 			for &arg in v.args {
-				if expr, ok := get_poly_map(arg, poly_map); ok {
-					arg = expr
-				}
+				arg = replace_poly_expr(arg, poly_map)
 			}
 		}
 
@@ -932,7 +845,7 @@ call_arg_is_untyped :: proc(call_arg: CallArg) -> bool {
 	if call_arg.is_nil || call_arg.implicit_selector != nil || !call_arg.has_symbol {
 		return true
 	}
-	if _, ok := call_arg.symbol.value.(SymbolUntypedValue); ok {
+	if symbol_is_untyped(call_arg.symbol) {
 		return true
 	}
 	return false
@@ -1617,6 +1530,66 @@ get_poly_param_name :: proc(expr: ^ast.Expr) -> (string, bool) {
 	return "", false
 }
 
+@(private = "file")
+build_poly_call_bindings :: proc(
+	ast_context: ^AstContext,
+	poly_params: ^ast.Field_List,
+	collect_args := true,
+) -> (
+	poly_map: map[string]^ast.Expr,
+	poly_names: [dynamic]string,
+	args: [dynamic]^ast.Expr,
+) {
+	poly_map = make(map[string]^ast.Expr, 0, context.temp_allocator)
+	poly_names = make([dynamic]string, 0, ast_context.allocator)
+	args = make([dynamic]^ast.Expr, 0, ast_context.allocator)
+	if ast_context.call == nil {
+		return
+	}
+
+	i := 0
+	for param in poly_params.list {
+		if param == nil {
+			continue
+		}
+		for name in param.names {
+			append(&poly_names, strings.clone(node_to_string(name), ast_context.allocator))
+			if len(ast_context.call.args) <= i {
+				break
+			}
+			if param.type == nil {
+				continue
+			}
+
+			if collect_args {
+				arg := clone_expr(ast_context.call.args[i], ast_context.allocator, nil)
+				if poly_name, ok := get_poly_param_name(name); ok {
+					poly_map[poly_name] = arg
+					poly_names[i] = strings.clone(node_to_string(ast_context.call.args[i]), ast_context.allocator)
+				}
+				append(&args, arg)
+			} else if poly_name, ok := get_poly_param_name(name); ok {
+				poly_map[poly_name] = clone_expr(ast_context.call.args[i], ast_context.allocator, nil)
+				poly_names[i] = strings.clone(node_to_string(ast_context.call.args[i]), ast_context.allocator)
+			}
+
+			i += 1
+		}
+	}
+	return
+}
+
+@(private = "file")
+apply_poly_replacements :: proc(types: []^ast.Expr, poly_map: ^map[string]^ast.Expr) {
+	for type, i in types {
+		if replacement, ok := get_poly_map(type, poly_map); ok {
+			types[i] = replacement
+		} else if type != nil {
+			find_and_replace_poly_type(type, poly_map)
+		}
+	}
+}
+
 resolve_poly_struct :: proc(ast_context: ^AstContext, b: ^SymbolStructValueBuilder, poly_params: ^ast.Field_List) {
 	if ast_context.call == nil {
 		return
@@ -1624,47 +1597,18 @@ resolve_poly_struct :: proc(ast_context: ^AstContext, b: ^SymbolStructValueBuild
 
 	spall.trace(#procedure)
 
-	i := 0
+	poly_map, poly_names, args := build_poly_call_bindings(ast_context, poly_params)
 
-	poly_map := make(map[string]^ast.Expr, 0, context.temp_allocator)
 	clear(&b.poly_names)
-
-	for param in poly_params.list {
-		if param == nil {
-			continue
-		}
-		for name in param.names {
-			append(&b.poly_names, strings.clone(node_to_string(name), ast_context.allocator))
-			if len(ast_context.call.args) <= i {
-				break
-			}
-
-			if param.type == nil {
-				continue
-			}
-
-			arg := clone_expr(ast_context.call.args[i], ast_context.allocator, nil)
-
-			if poly_name, ok := get_poly_param_name(name); ok {
-				poly_map[poly_name] = arg
-				b.poly_names[i] = strings.clone(node_to_string(ast_context.call.args[i]), ast_context.allocator)
-			}
-
-			append(&b.args, arg)
-
-			i += 1
-		}
+	for name in poly_names {
+		append(&b.poly_names, name)
+	}
+	for arg in args {
+		append(&b.args, arg)
 	}
 
-	for type, i in b.types {
-		if replacement, ok := get_poly_map(type, &poly_map); ok {
-			b.types[i] = replacement
-		} else if type != nil {
-			find_and_replace_poly_type(type, &poly_map)
-		}
-	}
+	apply_poly_replacements(b.types[:], &poly_map)
 }
-
 
 resolve_poly_union :: proc(ast_context: ^AstContext, poly_params: ^ast.Field_List, symbol: ^Symbol) {
 	if ast_context.call == nil {
@@ -1679,42 +1623,7 @@ resolve_poly_union :: proc(ast_context: ^AstContext, poly_params: ^ast.Field_Lis
 
 	spall.trace(#procedure)
 
-	i := 0
-
-	poly_map := make(map[string]^ast.Expr, 0, context.temp_allocator)
-	poly_names := make([dynamic]string, 0, ast_context.allocator)
-
-	for param in poly_params.list {
-		if param == nil {
-			continue
-		}
-
-		for name in param.names {
-			append(&poly_names, strings.clone(node_to_string(name), ast_context.allocator))
-			if len(ast_context.call.args) <= i {
-				break
-			}
-
-			if param.type == nil {
-				continue
-			}
-
-			if poly_name, ok := get_poly_param_name(name); ok {
-				poly_map[poly_name] = clone_expr(ast_context.call.args[i], ast_context.allocator, nil)
-				poly_names[i] = strings.clone(node_to_string(ast_context.call.args[i]), ast_context.allocator)
-			}
-
-			i += 1
-		}
-	}
-
-	for type, i in symbol_value.types {
-		if replacement, ok := get_poly_map(type, &poly_map); ok {
-			symbol_value.types[i] = replacement
-		} else if type != nil {
-			find_and_replace_poly_type(type, &poly_map)
-		}
-	}
-
+	poly_map, poly_names, _ := build_poly_call_bindings(ast_context, poly_params, collect_args = false)
+	apply_poly_replacements(symbol_value.types, &poly_map)
 	symbol_value.poly_names = poly_names[:]
 }

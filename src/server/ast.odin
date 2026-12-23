@@ -363,6 +363,27 @@ is_expr_basic_lit :: proc(expr: ^ast.Expr) -> bool {
 	return ok
 }
 
+@(private = "package")
+enum_field_parts :: proc(field: ^ast.Expr) -> (name: string, ident: ^ast.Ident, value: ^ast.Expr, ok: bool) {
+	if field == nil {
+		return "", nil, nil, false
+	}
+	#partial switch v in field.derived {
+	case ^ast.Ident:
+		return v.name, v, nil, true
+	case ^ast.Field_Value:
+		if id, is_ident := v.field.derived.(^ast.Ident); is_ident {
+			return id.name, id, v.value, true
+		}
+		if binary, is_binary := v.field.derived.(^ast.Binary_Expr); is_binary {
+			if id, is_ident := binary.left.derived.(^ast.Ident); is_ident {
+				return id.name, id, binary.right, true
+			}
+		}
+	}
+	return "", nil, nil, false
+}
+
 unwrap_attr_elem :: proc(elem: ^ast.Expr) -> (^ast.Ident, ^ast.Expr, bool) {
 	#partial switch v in elem.derived {
 	case ^ast.Field_Value:

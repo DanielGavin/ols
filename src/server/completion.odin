@@ -611,7 +611,7 @@ handle_matching :: proc(
 			}
 		}
 
-		if _, ok := result_symbol.value.(SymbolUntypedValue); ok && arg_symbol.type == .Keyword {
+		if symbol_is_untyped(result_symbol) && arg_symbol.type == .Keyword {
 			if _, ok := are_symbol_untyped_basic_same_typed(arg_symbol, result_symbol); !ok {
 				if _, ok := are_symbol_untyped_basic_same_typed(result_symbol, arg_symbol); !ok {
 					return true

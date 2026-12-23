@@ -161,75 +161,25 @@ const_align_forward :: proc(x, align: i64) -> i64 {
 }
 
 @(private = "file")
-layout_is_numeric_type_name :: proc(name: string) -> bool {
-	switch name {
-	case "int", "uint", "uintptr", "isize", "usize",
-	     "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "i128", "u128",
-	     "byte", "rune",
-	     "i16le", "i16be", "i32le", "i32be", "i64le", "i64be", "i128le", "i128be",
-	     "u16le", "u16be", "u32le", "u32be", "u64le", "u64be", "u128le", "u128be":
-		return true
-	}
-	return false
-}
-
-@(private = "file")
-layout_apply_int_cast :: proc(name: string, value: i64) -> i64 {
-	bits := 0
-	signed := false
-	switch name {
-	case "i8", "i8le", "i8be":
-		bits, signed = 8, true
-	case "u8", "byte", "u8le", "u8be":
-		bits = 8
-	case "i16", "i16le", "i16be":
-		bits, signed = 16, true
-	case "u16", "u16le", "u16be":
-		bits = 16
-	case "i32", "i32le", "i32be", "rune":
-		bits, signed = 32, true
-	case "u32", "u32le", "u32be":
-		bits = 32
-	case "i64", "i64le", "i64be":
-		bits, signed = 64, true
-	case "u64", "u64le", "u64be":
-		bits = 64
-	}
-	if bits > 0 && bits < 64 {
-		mask := (u64(1) << u64(bits)) - 1
-		x := u64(value) & mask
-		if signed && (x & (u64(1) << u64(bits - 1))) != 0 {
-			x |= ~mask
-		}
-		return i64(x)
-	}
-	return value
-}
-
-@(private = "file")
 layout_cast_type_name :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> (string, bool) {
 	if expr == nil {
 		return "", false
 	}
-	#partial switch v in expr.derived {
-	case ^ast.Ident:
-		if layout_is_numeric_type_name(v.name) {
-			return v.name, true
-		}
+	if paren, is_paren := expr.derived.(^ast.Paren_Expr); is_paren {
+		return layout_cast_type_name(ast_context, paren.expr)
+	}
+	if name, is_cast := syntactic_integer_type_name(expr); is_cast {
+		return name, true
+	}
+	if _, is_ident := expr.derived.(^ast.Ident); is_ident {
 		if symbol, ok := resolve_type_expression(ast_context, expr); ok {
 			#partial switch value in symbol.value {
 			case SymbolBasicValue:
-				if value.ident != nil && layout_is_numeric_type_name(value.ident.name) {
+				if value.ident != nil && is_integer_type_name(value.ident.name) {
 					return value.ident.name, true
 				}
 			}
 		}
-	case ^ast.Selector_Expr:
-		if v.field != nil && layout_is_numeric_type_name(v.field.name) {
-			return v.field.name, true
-		}
-	case ^ast.Paren_Expr:
-		return layout_cast_type_name(ast_context, v.expr)
 	}
 	return "", false
 }
@@ -239,20 +189,14 @@ layout_eval_len :: proc(ast_context: ^AstContext, arg: ^ast.Expr, depth: int) ->
 	if arg == nil {
 		return 0, false
 	}
+	if n, is_direct := ast_direct_len(arg); is_direct {
+		return i64(n), true
+	}
 	#partial switch v in arg.derived {
 	case ^ast.Array_Type:
 		if v.len != nil {
 			return eval_const_int(ast_context, v.len, depth + 1)
 		}
-	case ^ast.Comp_Lit:
-		return i64(len(v.elems)), true
-	case ^ast.Basic_Lit:
-		if v.tok.kind == .String {
-			s, _, err := strconv.unquote_string(v.tok.text, context.temp_allocator)
-			return i64(len(s)), err == nil
-		}
-	case ^ast.Enum_Type:
-		return i64(len(v.fields)), true
 	case ^ast.Ident:
 		symbol := resolve_type_identifier(ast_context, v^) or_return
 		if enum_value, is_enum := symbol.value.(SymbolEnumValue); is_enum {
@@ -316,7 +260,7 @@ eval_const_int :: proc(
 	value: i64,
 	ok: bool,
 ) {
-	if expr == nil || depth > LAYOUT_MAX_DEPTH {
+	if expr == nil || depth_limit_reached(depth, LAYOUT_MAX_DEPTH) {
 		return 0, false
 	}
 
@@ -324,25 +268,14 @@ eval_const_int :: proc(
 
 	#partial switch v in expr.derived {
 	case ^ast.Basic_Lit:
-		#partial switch v.tok.kind {
-		case .Integer:
-			text, _ := strings.remove_all(v.tok.text, "_", context.temp_allocator)
-			return strconv.parse_i64(text)
-		case .Rune:
-			text := v.tok.text
-			if len(text) < 3 {
-				return 0, false
-			}
-			r, _, _, err := strconv.unquote_char(text[1:len(text) - 1], '\'')
-			return i64(r), err == nil
-		}
+		return parse_integer_literal(v.tok)
 	case ^ast.Paren_Expr:
 		return eval_const_int(ast_context, v.expr, depth + 1, locals)
 	case ^ast.Type_Cast:
 		x := eval_const_int(ast_context, v.expr, depth + 1, locals) or_return
 		if v.tok.kind == .Cast {
 			if name, name_ok := layout_cast_type_name(ast_context, v.type); name_ok {
-				return layout_apply_int_cast(name, x), true
+				return apply_integer_cast(name, x), true
 			}
 		}
 		return x, true
@@ -365,30 +298,7 @@ eval_const_int :: proc(
 	case ^ast.Binary_Expr:
 		x := eval_const_int(ast_context, v.left, depth + 1, locals) or_return
 		y := eval_const_int(ast_context, v.right, depth + 1, locals) or_return
-		#partial switch v.op.kind {
-		case .Add:
-			return x + y, true
-		case .Sub:
-			return x - y, true
-		case .Mul:
-			return x * y, true
-		case .Quo:
-			return y == 0 ? 0 : x / y, y != 0
-		case .Mod:
-			return y == 0 ? 0 : x % y, y != 0
-		case .Shl:
-			return x << u64(y), y >= 0
-		case .Shr:
-			return x >> u64(y), y >= 0
-		case .And:
-			return x & y, true
-		case .Or:
-			return x | y, true
-		case .Xor:
-			return x ~ y, true
-		case .And_Not:
-			return x &~ y, true
-		}
+		return eval_integer_binary(v.op.kind, x, y)
 	case ^ast.Ident:
 		if locals != nil {
 			if value, found := locals[v.name]; found {
@@ -439,7 +349,7 @@ eval_const_int :: proc(
 		if len(v.args) == 1 {
 			if name, is_cast := layout_cast_type_name(ast_context, v.expr); is_cast {
 				x := eval_const_int(ast_context, v.args[0], depth + 1, locals) or_return
-				return layout_apply_int_cast(name, x), true
+				return apply_integer_cast(name, x), true
 			}
 		}
 	}
@@ -460,8 +370,7 @@ eval_const_symbol :: proc(
 		return eval_const_int(ast_context, symbol.value_expr, depth + 1)
 	}
 	if v, is_untyped := symbol.value.(SymbolUntypedValue); is_untyped && v.type == .Integer {
-		text, _ := strings.remove_all(v.tok.text, "_", context.temp_allocator)
-		return strconv.parse_i64(text)
+		return parse_integer_literal(v.tok)
 	}
 	return 0, false
 }
@@ -698,7 +607,7 @@ struct_layout :: proc(
 	result: Type_Layout,
 	ok: bool,
 ) {
-	if depth > LAYOUT_MAX_DEPTH {
+	if depth_limit_reached(depth, LAYOUT_MAX_DEPTH) {
 		return {}, false
 	}
 
@@ -807,7 +716,7 @@ soa_split_columns :: proc(
 	columns: ^[dynamic]Type_Layout,
 	depth: int,
 ) -> (ok: bool) {
-	if type_expr == nil || depth > LAYOUT_MAX_DEPTH {
+	if type_expr == nil || depth_limit_reached(depth, LAYOUT_MAX_DEPTH) {
 		return false
 	}
 	symbol := resolve_type_expression(ast_context, type_expr) or_return
@@ -856,7 +765,7 @@ soa_element_columns :: proc(
 	ok: bool,
 ) {
 	columns = make([dynamic]Type_Layout, context.temp_allocator)
-	if elem == nil || depth > LAYOUT_MAX_DEPTH {
+	if elem == nil || depth_limit_reached(depth, LAYOUT_MAX_DEPTH) {
 		return columns, false
 	}
 	symbol := resolve_type_expression(ast_context, elem) or_return
@@ -892,7 +801,7 @@ soa_element_columns :: proc(
 }
 
 type_expr_layout :: proc(ast_context: ^AstContext, expr: ^ast.Expr, depth := 0) -> (result: Type_Layout, ok: bool) {
-	if expr == nil || depth > LAYOUT_MAX_DEPTH {
+	if expr == nil || depth_limit_reached(depth, LAYOUT_MAX_DEPTH) {
 		return {}, false
 	}
 	symbol := resolve_type_expression(ast_context, expr) or_return
@@ -900,7 +809,7 @@ type_expr_layout :: proc(ast_context: ^AstContext, expr: ^ast.Expr, depth := 0) 
 }
 
 symbol_layout :: proc(ast_context: ^AstContext, symbol: Symbol, depth := 0) -> (result: Type_Layout, ok: bool) {
-	if depth > LAYOUT_MAX_DEPTH {
+	if depth_limit_reached(depth, LAYOUT_MAX_DEPTH) {
 		return {}, false
 	}
 

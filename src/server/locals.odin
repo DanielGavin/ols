@@ -794,7 +794,7 @@ get_locals_range_vals :: proc(
 				if ident, ok := unwrap_ident(vals[0]); ok {
 					type_expr: ^ast.Expr = make_int_ast(ast_context, ident.pos, ident.end)
 					if range_symbol, ok := resolve_type_expression(ast_context, expr); ok {
-						if _, ok := range_symbol.value.(SymbolUntypedValue); !ok {
+						if !symbol_is_untyped(range_symbol) {
 							type_expr = expr
 						}
 					}

@@ -129,7 +129,7 @@ register_when_type_def :: proc(
 	value: ^ast.Expr,
 	depth: int,
 ) -> bool {
-	if value == nil || depth > 16 {
+	if value == nil || depth_limit_reached(depth, MAX_TYPE_DEF_DEPTH) {
 		return false
 	}
 
@@ -280,7 +280,7 @@ resolve_when_expr_with_locals :: proc(
 	_when_expr: When_Expr,
 	ok: bool,
 ) {
-	if depth > 64 {
+	if depth_limit_reached(depth) {
 		return {}, false
 	}
 
@@ -314,9 +314,9 @@ resolve_when_expr_with_locals :: proc(
 		case ^ast.Type_Cast:
 			x := resolve_when_expr_with_locals(when_expr_map, locals, odin_expr.expr, depth + 1) or_return
 			if odin_expr.tok.kind == .Cast {
-				if name, name_ok := when_cast_type_name(odin_expr.type); name_ok {
+				if name, name_ok := syntactic_integer_type_name(odin_expr.type); name_ok {
 					if int_val, int_ok := when_value_as_int(x); int_ok {
-						return when_apply_int_cast(name, int_val), true
+						return int(apply_integer_cast(name, int_val)), true
 					}
 				}
 			}
@@ -342,41 +342,12 @@ resolve_when_expr_with_locals :: proc(
 }
 
 @(private = "file")
-remove_underscores :: proc(text: string) -> string {
-	has_underscore := false
-	for i in 0 ..< len(text) {
-		if text[i] == '_' {
-			has_underscore = true
-			break
-		}
-	}
-	if !has_underscore {
-		return text
-	}
-	buf := make([dynamic]u8, 0, len(text), context.temp_allocator)
-	for i in 0 ..< len(text) {
-		if text[i] != '_' {
-			append(&buf, text[i])
-		}
-	}
-	return string(buf[:])
-}
-
-@(private = "file")
 resolve_when_basic_lit :: proc(when_expr_map: map[string]When_Expr, lit: ast.Basic_Lit) -> (When_Expr, bool) {
 	if lit.tok.kind == .String {
 		s, _, err := strconv.unquote_string(lit.tok.text, context.temp_allocator)
 		return s, err == nil
 	}
-	if lit.tok.kind == .Rune {
-		text := lit.tok.text
-		if len(text) >= 3 {
-			if r, _, _, err := strconv.unquote_char(text[1:len(text) - 1], '\''); err == nil {
-				return int(r), true
-			}
-		}
-	}
-	if v, ok := strconv.parse_i64(remove_underscores(lit.tok.text)); ok {
+	if v, ok := parse_integer_literal(lit.tok); ok {
 		return int(v), true
 	}
 	if v, ok := strconv.parse_bool(lit.tok.text); ok {
@@ -452,27 +423,6 @@ resolve_when_selector :: proc(
 }
 
 @(private = "file")
-when_enum_field_parts :: proc(field: ^ast.Expr) -> (name: string, value: ^ast.Expr, ok: bool) {
-	if field == nil {
-		return "", nil, false
-	}
-	#partial switch v in field.derived {
-	case ^ast.Ident:
-		return v.name, nil, true
-	case ^ast.Field_Value:
-		if ident, is_ident := v.field.derived.(^ast.Ident); is_ident {
-			return ident.name, v.value, true
-		}
-		if binary, is_binary := v.field.derived.(^ast.Binary_Expr); is_binary {
-			if ident, is_ident := binary.left.derived.(^ast.Ident); is_ident {
-				return ident.name, binary.right, true
-			}
-		}
-	}
-	return "", nil, false
-}
-
-@(private = "file")
 when_eval_enum_members :: proc(
 	when_expr_map: map[string]When_Expr,
 	enum_type: ^ast.Enum_Type,
@@ -482,7 +432,7 @@ when_eval_enum_members :: proc(
 	values: []i64,
 	ok: bool,
 ) {
-	if enum_type == nil || depth > 64 {
+	if enum_type == nil || depth_limit_reached(depth) {
 		return {}, {}, false
 	}
 
@@ -492,7 +442,7 @@ when_eval_enum_members :: proc(
 	current: i64 = -1
 
 	for field in enum_type.fields {
-		name, value_expr, valid := when_enum_field_parts(field)
+		name, _, value_expr, valid := enum_field_parts(field)
 		if !valid {
 			return {}, {}, false
 		}
@@ -517,13 +467,11 @@ when_enum_member_lookup :: proc(
 	member: string,
 	depth: int,
 ) -> (result: When_Expr, ok: bool) {
-	names, values := when_eval_enum_members(when_expr_map, enum_type, depth) or_return
-	for name, i in names {
-		if name == member {
-			return When_Enum_Member{name = name, value = values[i], has_value = true}, true
-		}
+	value, found := when_enum_member_value(when_expr_map, enum_type, member, depth)
+	if !found {
+		return {}, false
 	}
-	return {}, false
+	return When_Enum_Member{name = member, value = value, has_value = true}, true
 }
 
 @(private = "file")
@@ -548,7 +496,7 @@ when_resolve_bitset_elem :: proc(
 	type_expr: ^ast.Expr,
 	depth: int,
 ) -> (elem: ^ast.Expr, ok: bool) {
-	if type_expr == nil || depth > 64 {
+	if type_expr == nil || depth_limit_reached(depth) {
 		return nil, false
 	}
 	#partial switch v in type_expr.derived {
@@ -575,7 +523,7 @@ when_resolve_enum_type :: proc(
 	elem_expr: ^ast.Expr,
 	depth: int,
 ) -> (enum_type: ^ast.Enum_Type, ok: bool) {
-	if elem_expr == nil || depth > 64 {
+	if elem_expr == nil || depth_limit_reached(depth) {
 		return nil, false
 	}
 	#partial switch v in elem_expr.derived {
@@ -634,6 +582,28 @@ when_bitset_add_key :: proc(keys: ^[dynamic]string, key: string) {
 }
 
 @(private = "file")
+when_is_range_op :: proc(kind: tokenizer.Token_Kind) -> bool {
+	return kind == .Range_Half || kind == .Range_Full || kind == .Ellipsis
+}
+
+@(private = "file")
+when_eval_range_bounds :: proc(
+	when_expr_map: map[string]When_Expr,
+	locals: ^map[string]When_Expr,
+	range_expr: ^ast.Binary_Expr,
+	depth: int,
+) -> (lo, hi: i64, ok: bool) {
+	lo_val := resolve_when_expr_with_locals(when_expr_map, locals, range_expr.left, depth + 1) or_return
+	hi_val := resolve_when_expr_with_locals(when_expr_map, locals, range_expr.right, depth + 1) or_return
+	lo = when_value_as_int(lo_val) or_return
+	hi = when_value_as_int(hi_val) or_return
+	if range_expr.op.kind == .Range_Half {
+		hi -= 1
+	}
+	return lo, hi, true
+}
+
+@(private = "file")
 when_bitset_range_universe :: proc(
 	when_expr_map: map[string]When_Expr,
 	locals: ^map[string]When_Expr,
@@ -642,21 +612,10 @@ when_bitset_range_universe :: proc(
 ) -> (keys: []string, ok: bool) {
 	elem := when_resolve_bitset_elem(when_expr_map, type_expr, depth) or_return
 	range_expr, is_range := elem.derived.(^ast.Binary_Expr)
-	if !is_range {
+	if !is_range || !when_is_range_op(range_expr.op.kind) {
 		return nil, false
 	}
-	#partial switch range_expr.op.kind {
-	case .Range_Half, .Range_Full, .Ellipsis:
-	case:
-		return nil, false
-	}
-	lo_val := resolve_when_expr_with_locals(when_expr_map, locals, range_expr.left, depth + 1) or_return
-	hi_val := resolve_when_expr_with_locals(when_expr_map, locals, range_expr.right, depth + 1) or_return
-	lo := when_value_as_int(lo_val) or_return
-	hi := when_value_as_int(hi_val) or_return
-	if range_expr.op.kind == .Range_Half {
-		hi -= 1
-	}
+	lo, hi := when_eval_range_bounds(when_expr_map, locals, range_expr, depth) or_return
 	if hi < lo {
 		return {}, true
 	}
@@ -743,58 +702,39 @@ resolve_when_comp_lit :: proc(
 			// `field = value` is not valid in a bit_set literal.
 			return {}, false
 		}
-		if range_expr, is_range := elem.derived.(^ast.Binary_Expr); is_range {
-			is_range_op := false
-			hi_adjust: i64 = 0
-			#partial switch range_expr.op.kind {
-			case .Range_Half:
-				is_range_op = true
-				hi_adjust = -1
-			case .Range_Full, .Ellipsis:
-				is_range_op = true
+		if range_expr, is_range := elem.derived.(^ast.Binary_Expr); is_range && when_is_range_op(range_expr.op.kind) {
+			lo, hi, bounds_ok := when_eval_range_bounds(when_expr_map, locals, range_expr, depth)
+			if !bounds_ok || hi < lo || hi - lo > 4096 {
+				return {}, false
 			}
-			if is_range_op {
-				lo_val := resolve_when_expr_with_locals(when_expr_map, locals, range_expr.left, depth + 1) or_return
-				hi_val := resolve_when_expr_with_locals(when_expr_map, locals, range_expr.right, depth + 1) or_return
-				lo := when_value_as_int(lo_val) or_return
-				hi := (when_value_as_int(hi_val) or_return) + hi_adjust
-				if hi < lo || hi - lo > 4096 {
-					return {}, false
-				}
-				for value := lo; value <= hi; value += 1 {
-					when_bitset_add_key(&keys, when_int_key(value))
-				}
-				continue
+			for value := lo; value <= hi; value += 1 {
+				when_bitset_add_key(&keys, when_int_key(value))
 			}
+			continue
 		}
 
 		if implicit, is_implicit := elem.derived.(^ast.Implicit_Selector_Expr); is_implicit {
-			if enum_type != nil {
-				if member_value, found := when_enum_member_value(when_expr_map, enum_type, implicit.field.name, depth + 1); found {
-					when_bitset_add_key(&keys, when_int_key(member_value))
-					continue
-				}
+			key, key_ok := when_bitset_element_key(
+				when_expr_map,
+				When_Enum_Member{name = implicit.field.name},
+				enum_type,
+				depth + 1,
+			)
+			if !key_ok {
+				return {}, false
 			}
-			when_bitset_add_key(&keys, when_name_key(implicit.field.name))
+			when_bitset_add_key(&keys, key)
 			continue
 		}
 
 		value := resolve_when_expr_with_locals(when_expr_map, locals, elem, depth + 1) or_return
-		#partial switch v in value {
-		case int:
-			when_bitset_add_key(&keys, when_int_key(i64(v)))
-		case When_Enum_Member:
-			if enum_type != nil {
-				if member_value, found := when_enum_member_value(when_expr_map, enum_type, v.name, depth + 1); found {
-					when_bitset_add_key(&keys, when_int_key(member_value))
-					continue
-				}
+		#partial switch _ in value {
+		case int, When_Enum_Member:
+			key, key_ok := when_bitset_element_key(when_expr_map, value, enum_type, depth + 1)
+			if !key_ok {
+				return {}, false
 			}
-			if v.has_value {
-				when_bitset_add_key(&keys, when_int_key(v.value))
-			} else {
-				when_bitset_add_key(&keys, when_name_key(v.name))
-			}
+			when_bitset_add_key(&keys, key)
 		case:
 			return {}, false
 		}
@@ -804,50 +744,38 @@ resolve_when_comp_lit :: proc(
 }
 
 @(private = "file")
-when_bitset_union :: proc(a, b: []string) -> []string {
+when_bitset_combine :: proc(a, b: []string, op: tokenizer.Token_Kind) -> []string {
 	result := make([dynamic]string, 0, len(a) + len(b), context.temp_allocator)
-	for k in a {
-		when_bitset_add_key(&result, k)
-	}
-	for k in b {
-		when_bitset_add_key(&result, k)
-	}
-	return result[:]
-}
-
-@(private = "file")
-when_bitset_difference :: proc(a, b: []string) -> []string {
-	result := make([dynamic]string, 0, len(a), context.temp_allocator)
-	for k in a {
-		if !when_slice_contains(b, k) {
+	#partial switch op {
+	case .Add, .Or:
+		for k in a {
 			when_bitset_add_key(&result, k)
 		}
-	}
-	return result[:]
-}
-
-@(private = "file")
-when_bitset_intersection :: proc(a, b: []string) -> []string {
-	result := make([dynamic]string, 0, min(len(a), len(b)), context.temp_allocator)
-	for k in a {
-		if when_slice_contains(b, k) {
+		for k in b {
 			when_bitset_add_key(&result, k)
 		}
-	}
-	return result[:]
-}
-
-@(private = "file")
-when_bitset_xor :: proc(a, b: []string) -> []string {
-	result := make([dynamic]string, 0, len(a) + len(b), context.temp_allocator)
-	for k in a {
-		if !when_slice_contains(b, k) {
-			when_bitset_add_key(&result, k)
+	case .Sub, .And_Not:
+		for k in a {
+			if !when_slice_contains(b, k) {
+				when_bitset_add_key(&result, k)
+			}
 		}
-	}
-	for k in b {
-		if !when_slice_contains(a, k) {
-			when_bitset_add_key(&result, k)
+	case .And:
+		for k in a {
+			if when_slice_contains(b, k) {
+				when_bitset_add_key(&result, k)
+			}
+		}
+	case .Xor:
+		for k in a {
+			if !when_slice_contains(b, k) {
+				when_bitset_add_key(&result, k)
+			}
+		}
+		for k in b {
+			if !when_slice_contains(a, k) {
+				when_bitset_add_key(&result, k)
+			}
 		}
 	}
 	return result[:]
@@ -926,40 +854,6 @@ resolve_when_unary :: proc(
 @(private = "file")
 when_int_binary :: proc(op: tokenizer.Token_Kind, x, y: i64) -> (When_Expr, bool) {
 	#partial switch op {
-	case .Add:
-		return int(x + y), true
-	case .Sub:
-		return int(x - y), true
-	case .Mul:
-		return int(x * y), true
-	case .Quo:
-		if y == 0 {
-			return {}, false
-		}
-		return int(x / y), true
-	case .Mod:
-		if y == 0 {
-			return {}, false
-		}
-		return int(x % y), true
-	case .Shl:
-		if y < 0 || y >= 64 {
-			return {}, false
-		}
-		return int(x << u64(y)), true
-	case .Shr:
-		if y < 0 || y >= 64 {
-			return {}, false
-		}
-		return int(x >> u64(y)), true
-	case .And:
-		return int(x & y), true
-	case .Or:
-		return int(x | y), true
-	case .Xor:
-		return int(x ~ y), true
-	case .And_Not:
-		return int(x &~ y), true
 	case .Cmp_Eq:
 		return x == y, true
 	case .Not_Eq:
@@ -972,6 +866,9 @@ when_int_binary :: proc(op: tokenizer.Token_Kind, x, y: i64) -> (When_Expr, bool
 		return x > y, true
 	case .Gt_Eq:
 		return x >= y, true
+	}
+	if result, ok := eval_integer_binary(op, x, y); ok {
+		return int(result), true
 	}
 	return {}, false
 }
@@ -1024,14 +921,9 @@ resolve_when_binary :: proc(
 				superset = superset && !when_bitset_equal(lhs_bitset.keys, rhs_bitset.keys)
 			}
 			return superset, true
-		case .Add, .Or:
-			return when_bitset_make(when_bitset_union(lhs_bitset.keys, rhs_bitset.keys), universe, enum_type), true
-		case .Sub, .And_Not:
-			return when_bitset_make(when_bitset_difference(lhs_bitset.keys, rhs_bitset.keys), universe, enum_type), true
-		case .And:
-			return when_bitset_make(when_bitset_intersection(lhs_bitset.keys, rhs_bitset.keys), universe, enum_type), true
-		case .Xor:
-			return when_bitset_make(when_bitset_xor(lhs_bitset.keys, rhs_bitset.keys), universe, enum_type), true
+		case .Add, .Or, .Sub, .And_Not, .And, .Xor:
+			keys := when_bitset_combine(lhs_bitset.keys, rhs_bitset.keys, op)
+			return when_bitset_make(keys, universe, enum_type), true
 		}
 		return {}, false
 	}
@@ -1109,72 +1001,6 @@ resolve_when_binary :: proc(
 }
 
 @(private = "file")
-when_is_numeric_type_name :: proc(name: string) -> bool {
-	switch name {
-	case "int", "uint", "uintptr", "isize", "usize",
-	     "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "i128", "u128",
-	     "byte", "rune",
-	     "i16le", "i16be", "i32le", "i32be", "i64le", "i64be", "i128le", "i128be",
-	     "u16le", "u16be", "u32le", "u32be", "u64le", "u64be", "u128le", "u128be":
-		return true
-	}
-	return false
-}
-
-@(private = "file")
-when_cast_type_name :: proc(type_expr: ^ast.Expr) -> (string, bool) {
-	if type_expr == nil {
-		return "", false
-	}
-	#partial switch v in type_expr.derived {
-	case ^ast.Ident:
-		if when_is_numeric_type_name(v.name) {
-			return v.name, true
-		}
-	case ^ast.Selector_Expr:
-		if v.field != nil && when_is_numeric_type_name(v.field.name) {
-			return v.field.name, true
-		}
-	case ^ast.Paren_Expr:
-		return when_cast_type_name(v.expr)
-	}
-	return "", false
-}
-
-@(private = "file")
-when_apply_int_cast :: proc(name: string, value: i64) -> int {
-	bits := 0
-	signed := false
-	switch name {
-	case "i8", "i8le", "i8be":
-		bits, signed = 8, true
-	case "u8", "byte", "u8le", "u8be":
-		bits = 8
-	case "i16", "i16le", "i16be":
-		bits, signed = 16, true
-	case "u16", "u16le", "u16be":
-		bits = 16
-	case "i32", "i32le", "i32be", "rune":
-		bits, signed = 32, true
-	case "u32", "u32le", "u32be":
-		bits = 32
-	case "i64", "i64le", "i64be":
-		bits, signed = 64, true
-	case "u64", "u64le", "u64be":
-		bits = 64
-	}
-	if bits > 0 && bits < 64 {
-		mask := (u64(1) << u64(bits)) - 1
-		x := u64(value) & mask
-		if signed && (x & (u64(1) << u64(bits - 1))) != 0 {
-			x |= ~mask
-		}
-		return int(i64(x))
-	}
-	return int(value)
-}
-
-@(private = "file")
 when_eval_len :: proc(
 	when_expr_map: map[string]When_Expr,
 	locals: ^map[string]When_Expr,
@@ -1184,22 +1010,14 @@ when_eval_len :: proc(
 	if arg == nil {
 		return {}, false
 	}
+	if n, is_direct := ast_direct_len(arg); is_direct {
+		return int(n), true
+	}
 	#partial switch v in arg.derived {
 	case ^ast.Array_Type:
 		if v.len != nil {
 			return resolve_when_expr_with_locals(when_expr_map, locals, v.len, depth + 1)
 		}
-	case ^ast.Comp_Lit:
-		return int(len(v.elems)), true
-	case ^ast.Basic_Lit:
-		if v.tok.kind == .String {
-			s, _, err := strconv.unquote_string(v.tok.text, context.temp_allocator)
-			if err == nil {
-				return int(len(s)), true
-			}
-		}
-	case ^ast.Enum_Type:
-		return int(len(v.fields)), true
 	case ^ast.Ident:
 		if existing, found := when_expr_map[v.name]; found {
 			#partial switch def in existing {
@@ -1229,7 +1047,7 @@ when_eval_type_layout :: proc(
 	align: i64,
 	ok: bool,
 ) {
-	if expr == nil || depth > 64 {
+	if expr == nil || depth_limit_reached(depth) {
 		return 0, 0, false
 	}
 	#partial switch v in expr.derived {
@@ -1286,15 +1104,9 @@ when_is_unsigned_type_ident :: proc(expr: ^ast.Expr) -> (bool, bool) {
 	if expr == nil {
 		return false, false
 	}
-	#partial switch v in expr.derived {
-	case ^ast.Ident:
-		switch v.name {
-		case "u8", "u16", "u32", "u64", "u128", "uint", "uintptr", "usize", "byte",
-		     "u16le", "u16be", "u32le", "u32be", "u64le", "u64be", "u128le", "u128be":
-			return true, true
-		case "int", "i8", "i16", "i32", "i64", "i128", "isize", "rune",
-		     "i16le", "i16be", "i32le", "i32be", "i64le", "i64be", "i128le", "i128be":
-			return false, true
+	if ident, ok := expr.derived.(^ast.Ident); ok {
+		if _, signed, is_integer := integer_type_info(ident.name); is_integer {
+			return !signed, true
 		}
 	}
 	return false, false
@@ -1360,10 +1172,10 @@ resolve_when_call :: proc(
 			}
 		}
 
-		if when_is_numeric_type_name(callee.name) && len(call.args) == 1 {
+		if is_integer_type_name(callee.name) && len(call.args) == 1 {
 			value := resolve_when_expr_with_locals(when_expr_map, locals, call.args[0], depth + 1) or_return
 			x := when_value_as_int(value) or_return
-			return when_apply_int_cast(callee.name, x), true
+			return int(apply_integer_cast(callee.name, x)), true
 		}
 	}
 
