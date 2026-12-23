@@ -65,13 +65,7 @@ resolve_definition_location :: proc(document: ^Document, position: common.Positi
 		return {}, false
 	}
 
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-	)
+	ast_context := make_document_ast_context(document)
 
 	ast_context.position_hint = position_context.hint
 

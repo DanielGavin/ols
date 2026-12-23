@@ -325,7 +325,8 @@ SymbolStructValueBuilder :: struct {
 	tags:              SymbolStructTags,
 }
 
-symbol_struct_value_builder_make_none :: proc(allocator := context.allocator) -> SymbolStructValueBuilder {
+@(private = "file")
+symbol_struct_value_builder_make_empty :: proc(allocator := context.allocator) -> SymbolStructValueBuilder {
 	return SymbolStructValueBuilder {
 		names = make([dynamic]string, allocator),
 		types = make([dynamic]^ast.Expr, allocator),
@@ -345,28 +346,17 @@ symbol_struct_value_builder_make_none :: proc(allocator := context.allocator) ->
 	}
 }
 
+symbol_struct_value_builder_make_none :: proc(allocator := context.allocator) -> SymbolStructValueBuilder {
+	return symbol_struct_value_builder_make_empty(allocator)
+}
+
 symbol_struct_value_builder_make_symbol :: proc(
 	symbol: Symbol,
 	allocator := context.allocator,
 ) -> SymbolStructValueBuilder {
-	return SymbolStructValueBuilder {
-		symbol = symbol,
-		names = make([dynamic]string, allocator),
-		types = make([dynamic]^ast.Expr, allocator),
-		field_flags = make([dynamic]ast.Field_Flags, allocator),
-		args = make([dynamic]^ast.Expr, allocator),
-		ranges = make([dynamic]common.Range, allocator),
-		docs = make([dynamic]^ast.Comment_Group, allocator),
-		comments = make([dynamic]^ast.Comment_Group, allocator),
-		usings = make([dynamic]int, allocator),
-		from_usings = make([dynamic]int, allocator),
-		unexpanded_usings = make([dynamic]int, allocator),
-		objc_ivars = make([dynamic]int, allocator),
-		poly_names = make([dynamic]string, allocator),
-		backing_types = make(map[int]^ast.Expr, allocator),
-		bit_sizes = make(map[int]^ast.Expr, allocator),
-		where_clauses = make([dynamic]^ast.Expr, allocator),
-	}
+	builder := symbol_struct_value_builder_make_empty(allocator)
+	builder.symbol = symbol
+	return builder
 }
 
 symbol_struct_value_builder_make_symbol_symbol_struct_value :: proc(

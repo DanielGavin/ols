@@ -215,6 +215,40 @@ collect_methods :: proc(
 }
 
 @(private = "file")
+append_method_completion_item :: proc(
+	ast_context: ^AstContext,
+	symbol: ^Symbol,
+	receiver: string,
+	references, dereferences: string,
+	has_additional_args: bool,
+	remove_edit: []TextEdit,
+	replace_range: common.Range,
+	results: ^[dynamic]CompletionResult,
+) {
+	new_text := build_method_call_text(
+		ast_context,
+		symbol,
+		receiver,
+		references,
+		dereferences,
+		has_additional_args,
+	)
+
+	item := CompletionItem {
+		label = symbol.name,
+		kind = symbol_type_to_completion_kind(symbol.type),
+		detail = get_short_signature(ast_context, symbol^),
+		additionalTextEdits = remove_edit,
+		textEdit = TextEdit{newText = new_text, range = replace_range},
+		insertTextFormat = .Snippet,
+		InsertTextMode = .adjustIndentation,
+		documentation = construct_symbol_docs(symbol^),
+	}
+
+	append(results, CompletionResult{completion_item = item})
+}
+
+@(private = "file")
 add_proc_method_completion :: proc(
 	ast_context: ^AstContext,
 	position_context: ^DocumentPositionContext,
@@ -238,27 +272,17 @@ add_proc_method_completion :: proc(
 
 	references, dereferences := compute_pointer_adjustments(first_arg_pointers, pointers)
 
-	new_text := build_method_call_text(
+	append_method_completion_item(
 		ast_context,
 		symbol,
 		receiver,
 		references,
 		dereferences,
 		len(value.arg_types) > 1,
+		remove_edit,
+		replace_range,
+		results,
 	)
-
-	item := CompletionItem {
-		label = symbol.name,
-		kind = symbol_type_to_completion_kind(symbol.type),
-		detail = get_short_signature(ast_context, symbol^),
-		additionalTextEdits = remove_edit,
-		textEdit = TextEdit{newText = new_text, range = replace_range},
-		insertTextFormat = .Snippet,
-		InsertTextMode = .adjustIndentation,
-		documentation = construct_symbol_docs(symbol^),
-	}
-
-	append(results, CompletionResult{completion_item = item})
 }
 
 @(private = "file")
@@ -313,20 +337,17 @@ add_proc_group_method_completion :: proc(
 		}
 	}
 
-	new_text := build_method_call_text(ast_context, symbol, receiver, references, dereferences, has_additional_args)
-
-	item := CompletionItem {
-		label = symbol.name,
-		kind = symbol_type_to_completion_kind(symbol.type),
-		detail = get_short_signature(ast_context, symbol^),
-		additionalTextEdits = remove_edit,
-		textEdit = TextEdit{newText = new_text, range = replace_range},
-		insertTextFormat = .Snippet,
-		InsertTextMode = .adjustIndentation,
-		documentation = construct_symbol_docs(symbol^),
-	}
-
-	append(results, CompletionResult{completion_item = item})
+	append_method_completion_item(
+		ast_context,
+		symbol,
+		receiver,
+		references,
+		dereferences,
+		has_additional_args,
+		remove_edit,
+		replace_range,
+		results,
+	)
 }
 
 @(private = "file")

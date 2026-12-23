@@ -1072,17 +1072,7 @@ node_equal_array :: proc(a, b: $A/[]^$T) -> bool {
 }
 
 node_equal_dynamic_array :: proc(a, b: $A/[dynamic]^$T) -> bool {
-	ret := true
-
-	if len(a) != len(b) {
-		return false
-	}
-
-	for elem, i in a {
-		ret &= node_equal(elem, b[i])
-	}
-
-	return ret
+	return node_equal_array(a[:], b[:])
 }
 
 node_equal_node :: proc(a, b: ^ast.Node) -> bool {

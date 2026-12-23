@@ -96,6 +96,20 @@ make_ast_context :: proc(
 	return ast_context
 }
 
+make_document_ast_context :: proc(
+	document: ^Document,
+	allocator := context.temp_allocator,
+) -> AstContext {
+	return make_ast_context(
+		document.ast,
+		document.imports,
+		document.package_name,
+		document.uri.uri,
+		document.fullpath,
+		allocator,
+	)
+}
+
 add_using :: proc(ast_context: ^AstContext, using_name: string, pkg_name: string) {
 	for u in ast_context.usings {
 		if u.alias == using_name {
@@ -832,6 +846,35 @@ append_call_result_args :: proc(
 	return true
 }
 
+@(private = "file")
+append_wrapped_call_result_args :: proc(
+	ast_context: ^AstContext,
+	call_arg: CallArg,
+	result_types: []^ast.Expr,
+	drop_optional_ok: bool,
+	results: ^[dynamic]CallArg,
+) -> bool {
+	types := result_types
+	if drop_optional_ok && len(types) >= 2 &&
+	   is_bool_type_expr(ast_context, types[len(types) - 1]) {
+		types = types[:len(types) - 1]
+	}
+	if len(types) == 0 {
+		return false
+	}
+	if call_arg.named && len(types) != 1 {
+		return false
+	}
+	return append_call_result_args(
+		ast_context,
+		types,
+		call_arg.named,
+		call_arg.name,
+		call_arg.value_expr,
+		results,
+	)
+}
+
 // Returns false if any of the arguments fail to resolve
 expand_call_args :: proc(ast_context: ^AstContext, call: ^ast.Call_Expr) -> ([]CallArg, bool) {
 	old_current_package := ast_context.current_package
@@ -905,22 +948,11 @@ expand_call_args :: proc(ast_context: ^AstContext, call: ^ast.Call_Expr) -> ([]C
 			}
 			if _, is_proc := symbol.value.(SymbolProcedureValue); is_proc {
 				result_types := get_proc_return_types(ast_context, symbol, call_expr, true)
-				if drop_optional_ok && len(result_types) >= 2 &&
-				   is_bool_type_expr(ast_context, result_types[len(result_types) - 1]) {
-					result_types = result_types[:len(result_types) - 1]
-				}
-				if len(result_types) == 0 {
-					return false
-				}
-				if call_arg.named && len(result_types) != 1 {
-					return false
-				}
-				return append_call_result_args(
+				return append_wrapped_call_result_args(
 					ast_context,
+					call_arg,
 					result_types,
-					call_arg.named,
-					call_arg.name,
-					call_arg.value_expr,
+					drop_optional_ok,
 					results,
 				)
 			}
@@ -945,22 +977,11 @@ expand_call_args :: proc(ast_context: ^AstContext, call: ^ast.Call_Expr) -> ([]C
 			if selector_ok {
 				if _, is_proc := selector.value.(SymbolProcedureValue); is_proc {
 					result_types := get_proc_return_types(ast_context, selector, selector_call.call, true)
-					if drop_optional_ok && len(result_types) >= 2 &&
-					   is_bool_type_expr(ast_context, result_types[len(result_types) - 1]) {
-						result_types = result_types[:len(result_types) - 1]
-					}
-					if len(result_types) == 0 {
-						return false
-					}
-					if call_arg.named && len(result_types) != 1 {
-						return false
-					}
-					return append_call_result_args(
+					return append_wrapped_call_result_args(
 						ast_context,
+						call_arg,
 						result_types,
-						call_arg.named,
-						call_arg.name,
-						call_arg.value_expr,
+						drop_optional_ok,
 						results,
 					)
 				}

@@ -73,13 +73,7 @@ get_completion_list :: proc(
 		}
 	}
 
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-	)
+	ast_context := make_document_ast_context(document)
 	ast_context.position_hint = position_context.hint
 	ast_context.current_package = ast_context.document_package
 	ast_context.value_decl = position_context.value_decl
@@ -1602,6 +1596,37 @@ get_selector_completion :: proc(
 	return is_incomplete
 }
 
+@(private = "file")
+append_swizzle_completions :: proc(
+	results: ^[dynamic]CompletionResult,
+	field: string,
+	components: []string,
+	expr_len: ^int,
+	expr_text: string,
+	channel_count := 0,
+) {
+	for k in components {
+		if expr_len^ <= 0 {
+			break
+		}
+		expr_len^ -= 1
+
+		detail: string
+		if channel_count > 0 {
+			detail = fmt.tprintf("%v%v: [%v]%v", field, k, channel_count, expr_text)
+		} else {
+			detail = fmt.tprintf("%v%v: %v", field, k, expr_text)
+		}
+
+		item := CompletionItem {
+			label  = fmt.tprintf("%v%v", field, k),
+			kind   = .Property,
+			detail = detail,
+		}
+		append(results, CompletionResult{completion_item = item})
+	}
+}
+
 add_fixed_array_selector_completions :: proc(
 	v: SymbolFixedArrayValue,
 	field: string,
@@ -1633,71 +1658,32 @@ add_fixed_array_selector_completions :: proc(
 		}
 	}
 
+	expr_text := node_to_string(v.expr)
 	if containsColor == 1 && containsCoord == 1 {
 		save := expr_len
-		for k in swizzle_color_components {
-			if expr_len <= 0 {
-				break
-			}
-
-			expr_len -= 1
-
-			item := CompletionItem {
-				label  = fmt.tprintf("%v%v", field, k),
-				kind   = .Property,
-				detail = fmt.tprintf("%v%v: %v", field, k, node_to_string(v.expr)),
-			}
-			append(results, CompletionResult{completion_item = item})
-		}
-
+		append_swizzle_completions(results, field, swizzle_color_components, &expr_len, expr_text)
 		expr_len = save
-
-		for k in swizzle_coord_components {
-			if expr_len <= 0 {
-				break
-			}
-
-			expr_len -= 1
-
-			item := CompletionItem {
-				label  = fmt.tprintf("%v%v", field, k),
-				kind   = .Property,
-				detail = fmt.tprintf("%v%v: %v", field, k, node_to_string(v.expr)),
-			}
-			append(results, CompletionResult{completion_item = item})
-		}
+		append_swizzle_completions(results, field, swizzle_coord_components, &expr_len, expr_text)
 	}
 
 	if containsColor > 1 {
-		for k in swizzle_color_components {
-			if expr_len <= 0 {
-				break
-			}
-
-			expr_len -= 1
-
-			item := CompletionItem {
-				label  = fmt.tprintf("%v%v", field, k),
-				kind   = .Property,
-				detail = fmt.tprintf("%v%v: [%v]%v", field, k, containsColor, node_to_string(v.expr)),
-			}
-			append(results, CompletionResult{completion_item = item})
-		}
+		append_swizzle_completions(
+			results,
+			field,
+			swizzle_color_components,
+			&expr_len,
+			expr_text,
+			containsColor,
+		)
 	} else if containsCoord > 1 {
-		for k in swizzle_coord_components {
-			if expr_len <= 0 {
-				break
-			}
-
-			expr_len -= 1
-
-			item := CompletionItem {
-				label  = fmt.tprintf("%v%v", field, k),
-				kind   = .Property,
-				detail = fmt.tprintf("%v%v: [%v]%v", field, k, containsCoord, node_to_string(v.expr)),
-			}
-			append(results, CompletionResult{completion_item = item})
-		}
+		append_swizzle_completions(
+			results,
+			field,
+			swizzle_coord_components,
+			&expr_len,
+			expr_text,
+			containsCoord,
+		)
 	}
 }
 
@@ -2894,89 +2880,51 @@ create_enum_completion_item :: proc(
 	return item
 }
 
-append_magic_map_completion :: proc(
-	position_context: ^DocumentPositionContext,
-	symbol: Symbol,
-	results: ^[dynamic]CompletionResult,
-) {
-	ranges, ok := get_selector_completion_ranges(position_context)
+@(private = "file")
+Magic_Completion_Context :: struct {
+	ranges:           Completion_Ranges,
+	additional_edits: []TextEdit,
+	symbol_str:       string,
+	dereferenced_str: string,
+	pointer_str:      string,
+}
 
+@(private = "file")
+get_magic_completion_edits :: proc(
+	position_context: ^DocumentPositionContext,
+) -> (
+	ranges: Completion_Ranges,
+	edits: []TextEdit,
+	ok: bool,
+) {
+	ranges, ok = get_selector_completion_ranges(position_context)
 	if !ok {
 		return
 	}
+	edits = make([]TextEdit, 1, context.temp_allocator)
+	edits[0] = TextEdit{range = ranges.remove, newText = ""}
+	return
+}
 
-	// allocator
-	{
-		item := CompletionItem {
-			label  = "allocator",
-			kind   = .Field,
-			detail = fmt.tprintf("%v.%v: %v", "Raw_Map", "allocator", "runtime.Allocator"),
-		}
-		append(results, CompletionResult{completion_item = item})
+@(private = "file")
+make_magic_completion_context :: proc(
+	position_context: ^DocumentPositionContext,
+	symbol: Symbol,
+) -> (
+	ctx: Magic_Completion_Context,
+	ok: bool,
+) {
+	ctx.ranges, ctx.additional_edits, ok = get_magic_completion_edits(position_context)
+	if !ok {
+		return
 	}
+	ctx.symbol_str = get_expression_string_from_position_context(position_context)
 
-	remove_edit := TextEdit {
-		range   = ranges.remove,
-		newText = "",
-	}
-
-	additionalTextEdits := make([]TextEdit, 1, context.temp_allocator)
-	additionalTextEdits[0] = remove_edit
-
-	symbol_str := get_expression_string_from_position_context(position_context)
 	deref_suffix := ""
 	if symbol.pointers > 1 {
 		deref_suffix = repeat("^", symbol.pointers - 1, context.temp_allocator)
 	}
-	dereferenced_symbol_str := fmt.tprint(symbol_str, deref_suffix, sep = "")
-
-	//for
-	{
-		item := CompletionItem {
-			label = "for",
-			kind = .Snippet,
-			detail = "for",
-			additionalTextEdits = additionalTextEdits,
-			textEdit = TextEdit {
-				newText = fmt.tprintf("for ${{1:k}}, ${{2:v}} in %v {{\n\t$0 \n}}", dereferenced_symbol_str),
-				range = ranges.replace,
-			},
-			insertTextFormat = .Snippet,
-			InsertTextMode = .adjustIndentation,
-		}
-
-		append(results, CompletionResult{completion_item = item})
-	}
-
-	//len
-	{
-		text := fmt.tprintf("len(%v)", dereferenced_symbol_str)
-
-		item := CompletionItem {
-			label = "len",
-			kind = .Function,
-			detail = "len",
-			textEdit = TextEdit{newText = text, range = ranges.replace},
-			additionalTextEdits = additionalTextEdits,
-		}
-
-		append(results, CompletionResult{completion_item = item})
-	}
-
-	//cap
-	{
-		text := fmt.tprintf("cap(%v)", dereferenced_symbol_str)
-
-		item := CompletionItem {
-			label = "cap",
-			kind = .Function,
-			detail = "cap",
-			textEdit = TextEdit{newText = text, range = ranges.replace},
-			additionalTextEdits = additionalTextEdits,
-		}
-
-		append(results, CompletionResult{completion_item = item})
-	}
+	ctx.dereferenced_str = fmt.tprint(ctx.symbol_str, deref_suffix, sep = "")
 
 	prefix := "&"
 	suffix := ""
@@ -2984,43 +2932,104 @@ append_magic_map_completion :: proc(
 		prefix = ""
 		suffix = repeat("^", symbol.pointers - 1, context.temp_allocator)
 	}
-	ptr_symbol_str := fmt.tprint(prefix, symbol_str, suffix, sep = "")
+	ctx.pointer_str = fmt.tprint(prefix, ctx.symbol_str, suffix, sep = "")
+	return
+}
+
+@(private = "file")
+append_magic_call_item :: proc(
+	results: ^[dynamic]CompletionResult,
+	ctx: Magic_Completion_Context,
+	name: string,
+	expr: string,
+	with_args: bool,
+) {
+	new_text: string
+	if with_args {
+		new_text = fmt.tprintf("%s(%v, $0)", name, expr)
+	} else {
+		new_text = fmt.tprintf("%s(%v)", name, expr)
+	}
+
+	item := CompletionItem {
+		label = name,
+		kind = .Function,
+		detail = name,
+		textEdit = TextEdit{newText = new_text, range = ctx.ranges.replace},
+		additionalTextEdits = ctx.additional_edits,
+	}
+	if with_args {
+		item.insertTextFormat = .Snippet
+		item.InsertTextMode = .adjustIndentation
+	}
+	append(results, CompletionResult{completion_item = item})
+}
+
+@(private = "file")
+append_magic_builtin_items :: proc(
+	results: ^[dynamic]CompletionResult,
+	ctx: Magic_Completion_Context,
+	names: []string,
+	with_args: bool,
+) {
+	for name in names {
+		append_magic_call_item(results, ctx, name, ctx.pointer_str, with_args)
+	}
+}
+
+@(private = "file")
+append_magic_snippet_item :: proc(
+	results: ^[dynamic]CompletionResult,
+	ctx: Magic_Completion_Context,
+	label: string,
+	new_text: string,
+) {
+	item := CompletionItem {
+		label = label,
+		kind = .Snippet,
+		detail = label,
+		additionalTextEdits = ctx.additional_edits,
+		textEdit = TextEdit{newText = new_text, range = ctx.ranges.replace},
+		insertTextFormat = .Snippet,
+		InsertTextMode = .adjustIndentation,
+	}
+	append(results, CompletionResult{completion_item = item})
+}
+
+append_magic_map_completion :: proc(
+	position_context: ^DocumentPositionContext,
+	symbol: Symbol,
+	results: ^[dynamic]CompletionResult,
+) {
+	ctx, ok := make_magic_completion_context(position_context, symbol)
+	if !ok {
+		return
+	}
+
+	// allocator
+	item := CompletionItem {
+		label  = "allocator",
+		kind   = .Field,
+		detail = fmt.tprintf("%v.%v: %v", "Raw_Map", "allocator", "runtime.Allocator"),
+	}
+	append(results, CompletionResult{completion_item = item})
+
+	//for
+	append_magic_snippet_item(
+		results,
+		ctx,
+		"for",
+		fmt.tprintf("for ${{1:k}}, ${{2:v}} in %v {{\n\t$0 \n}}", ctx.dereferenced_str),
+	)
+
+	append_magic_call_item(results, ctx, "len", ctx.dereferenced_str, false)
+	append_magic_call_item(results, ctx, "cap", ctx.dereferenced_str, false)
 
 	map_builtins_no_arg := []string{"clear", "shrink"}
-
-	for name in map_builtins_no_arg {
-		item := CompletionItem {
-			label = name,
-			kind = .Function,
-			detail = name,
-			textEdit = TextEdit {
-				newText = fmt.tprintf("%s(%v)", name, ptr_symbol_str),
-				range = ranges.replace,
-			},
-			additionalTextEdits = additionalTextEdits,
-		}
-
-		append(results, CompletionResult{completion_item = item})
-	}
+	append_magic_builtin_items(results, ctx, map_builtins_no_arg, false)
 
 	map_builtins_with_args := []string{"delete_key", "reserve", "map_insert", "map_upsert", "map_entry"}
-
-	for name in map_builtins_with_args {
-		item := CompletionItem {
-			label = name,
-			kind = .Function,
-			detail = name,
-			additionalTextEdits = additionalTextEdits,
-			textEdit = TextEdit {
-				newText = fmt.tprintf("%s(%v, $0)", name, ptr_symbol_str),
-				range = ranges.replace,
-			},
-			insertTextFormat = .Snippet,
-			InsertTextMode = .adjustIndentation,
-		}
-
-		append(results, CompletionResult{completion_item = item})
-	}
+	append_magic_builtin_items(results, ctx, map_builtins_with_args, true)
 }
 
 get_expression_string_from_position_context :: proc(position_context: ^DocumentPositionContext) -> string {
@@ -3056,59 +3065,21 @@ append_magic_array_like_completion :: proc(
 		return
 	}
 
-	ranges, ok := get_selector_completion_ranges(position_context)
-
+	ctx, ok := make_magic_completion_context(position_context, symbol)
 	if !ok {
 		return
 	}
 
-	remove_edit := TextEdit {
-		range   = ranges.remove,
-		newText = "",
-	}
-
-	additionalTextEdits := make([]TextEdit, 1, context.temp_allocator)
-	additionalTextEdits[0] = remove_edit
-
-	symbol_str := get_expression_string_from_position_context(position_context)
-	deref_suffix := ""
-	if symbol.pointers > 1 {
-		deref_suffix = repeat("^", symbol.pointers - 1, context.temp_allocator)
-	}
-	dereferenced_symbol_str := fmt.tprint(symbol_str, deref_suffix, sep = "")
-
 	//len
-	{
-		text := fmt.tprintf("len(%v)", dereferenced_symbol_str)
-
-		item := CompletionItem {
-			label = "len",
-			kind = .Function,
-			detail = "len",
-			textEdit = TextEdit{newText = text, range = ranges.replace},
-			additionalTextEdits = additionalTextEdits,
-		}
-
-		append(results, CompletionResult{completion_item = item})
-	}
+	append_magic_call_item(results, ctx, "len", ctx.dereferenced_str, false)
 
 	//for
-	{
-		item := CompletionItem {
-			label = "for",
-			kind = .Snippet,
-			detail = "for",
-			additionalTextEdits = additionalTextEdits,
-			textEdit = TextEdit {
-				newText = fmt.tprintf("for i in %v {{\n\t$0 \n}}", dereferenced_symbol_str),
-				range = ranges.replace,
-			},
-			insertTextFormat = .Snippet,
-			InsertTextMode = .adjustIndentation,
-		}
-
-		append(results, CompletionResult{completion_item = item})
-	}
+	append_magic_snippet_item(
+		results,
+		ctx,
+		"for",
+		fmt.tprintf("for i in %v {{\n\t$0 \n}}", ctx.dereferenced_str),
+	)
 
 	// This proc is shared between slices and dynamic arrays.
 	if _, ok := symbol.value.(SymbolDynamicArrayValue); !ok {
@@ -3116,54 +3087,18 @@ append_magic_array_like_completion :: proc(
 	}
 
 	//cap
-	{
-		text := fmt.tprintf("cap(%v)", dereferenced_symbol_str)
-
-		item := CompletionItem {
-			label = "cap",
-			kind = .Function,
-			detail = "cap",
-			textEdit = TextEdit{newText = text, range = ranges.replace},
-			additionalTextEdits = additionalTextEdits,
-		}
-
-		append(results, CompletionResult{completion_item = item})
-	}
+	append_magic_call_item(results, ctx, "cap", ctx.dereferenced_str, false)
 
 	// allocator
-	{
-		item := CompletionItem {
-			label  = "allocator",
-			kind   = .Field,
-			detail = fmt.tprintf("%v.%v: %v", "Raw_Dynamic_Array", "allocator", "runtime.Allocator"),
-		}
-		append(results, CompletionResult{completion_item = item})
+	allocator_item := CompletionItem {
+		label  = "allocator",
+		kind   = .Field,
+		detail = fmt.tprintf("%v.%v: %v", "Raw_Dynamic_Array", "allocator", "runtime.Allocator"),
 	}
-
-	prefix := "&"
-	suffix := ""
-	if symbol.pointers > 0 {
-		prefix = ""
-		suffix = repeat("^", symbol.pointers - 1, context.temp_allocator)
-	}
-	ptr_symbol_str := fmt.tprint(prefix, symbol_str, suffix, sep = "")
+	append(results, CompletionResult{completion_item = allocator_item})
 
 	dynamic_array_builtins_no_arg := []string{"pop", "pop_safe", "pop_front", "pop_front_safe", "clear"}
-
-	for name in dynamic_array_builtins_no_arg {
-		item := CompletionItem {
-			label = name,
-			kind = .Function,
-			detail = name,
-			textEdit = TextEdit {
-				newText = fmt.tprintf("%s(%v)", name, ptr_symbol_str),
-				range = ranges.replace,
-			},
-			additionalTextEdits = additionalTextEdits,
-		}
-
-		append(results, CompletionResult{completion_item = item})
-	}
+	append_magic_builtin_items(results, ctx, dynamic_array_builtins_no_arg, false)
 
 	dynamic_array_builtins := []string {
 		"append",
@@ -3179,23 +3114,7 @@ append_magic_array_like_completion :: proc(
 		"non_zero_reserve",
 		"non_zero_resize",
 	}
-
-	for name in dynamic_array_builtins {
-		item := CompletionItem {
-			label = name,
-			kind = .Function,
-			detail = name,
-			additionalTextEdits = additionalTextEdits,
-			textEdit = TextEdit {
-				newText = fmt.tprintf("%s(%v, $0)", name, ptr_symbol_str),
-				range = ranges.replace,
-			},
-			insertTextFormat = .Snippet,
-			InsertTextMode = .adjustIndentation,
-		}
-
-		append(results, CompletionResult{completion_item = item})
-	}
+	append_magic_builtin_items(results, ctx, dynamic_array_builtins, true)
 }
 
 append_magic_union_completion :: proc(
@@ -3203,37 +3122,25 @@ append_magic_union_completion :: proc(
 	receiver: string,
 	items: ^[dynamic]CompletionResult,
 ) {
-	ranges, ok := get_selector_completion_ranges(position_context)
-
+	ranges, additionalTextEdits, ok := get_magic_completion_edits(position_context)
 	if !ok {
 		return
 	}
 
-	remove_edit := TextEdit {
-		range   = ranges.remove,
-		newText = "",
-	}
-
-	additionalTextEdits := make([]TextEdit, 1, context.temp_allocator)
-	additionalTextEdits[0] = remove_edit
-
 	//switch
-	{
-		item := CompletionItem {
-			label = "switch",
-			kind = .Snippet,
-			detail = "switch",
-			additionalTextEdits = additionalTextEdits,
-			textEdit = TextEdit {
-				newText = fmt.tprintf("switch v in %v {{\n\t$0 \n}}", receiver),
-				range = ranges.replace,
-			},
-			insertTextFormat = .Snippet,
-			InsertTextMode = .adjustIndentation,
-		}
-
-		append(items, CompletionResult{completion_item = item})
+	item := CompletionItem {
+		label = "switch",
+		kind = .Snippet,
+		detail = "switch",
+		additionalTextEdits = additionalTextEdits,
+		textEdit = TextEdit {
+			newText = fmt.tprintf("switch v in %v {{\n\t$0 \n}}", receiver),
+			range = ranges.replace,
+		},
+		insertTextFormat = .Snippet,
+		InsertTextMode = .adjustIndentation,
 	}
+	append(items, CompletionResult{completion_item = item})
 }
 
 is_struct_field_hidden :: proc(name: string, selector: Symbol, ast_context: ^AstContext, config: ^common.Config) -> bool {

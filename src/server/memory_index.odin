@@ -62,7 +62,7 @@ memory_index_resolve_type_alias :: proc(
 	symbol: Symbol,
 	depth: int,
 ) -> (Symbol, bool) {
-	if depth > Max_Field_Type_Resolution_Depth {
+	if depth_limit_reached(depth, Max_Field_Type_Resolution_Depth) {
 		return {}, false
 	}
 
@@ -82,7 +82,7 @@ memory_index_resolve_field_type :: proc(
 	expr: ^ast.Expr,
 	depth := 0,
 ) -> (Symbol, bool) {
-	if expr == nil || depth > Max_Field_Type_Resolution_Depth {
+	if expr == nil || depth_limit_reached(depth, Max_Field_Type_Resolution_Depth) {
 		return {}, false
 	}
 
@@ -134,6 +134,75 @@ memory_index_resolve_field_type :: proc(
 }
 
 @(private = "file")
+Nested_Field_Kind :: enum {
+	Struct,
+	Bit_Field,
+}
+
+@(private = "file")
+traverse_nested_record :: proc(
+	index: ^MemoryIndex,
+	symbol: Symbol,
+	prefix: string,
+	matchers: []^common.FuzzyMatcher,
+	symbols: ^[dynamic]FuzzyResult,
+	depth: int,
+	max_depth: int,
+	active: ^map[rawptr]struct{},
+	names: []string,
+	types: []^ast.Expr,
+	kind: Nested_Field_Kind,
+) {
+	if len(names) == 0 {
+		return
+	}
+	key := rawptr(raw_data(names))
+	if _, ok := active^[key]; ok {
+		return
+	}
+	active^[key] = {}
+	defer delete_key(active, key)
+
+	for name, i in names {
+		full_name := fmt.tprintf("%s.%s", prefix, name)
+
+		field_type: Symbol
+		has_field_type := false
+		if i < len(types) {
+			field_type, has_field_type = memory_index_resolve_field_type(index, symbol.pkg, types[i])
+		}
+
+		if score, ok := score_name(matchers, full_name); ok {
+			s := symbol
+			if has_field_type {
+				s = field_type
+			}
+			#partial switch kind {
+			case .Struct:
+				if value, value_ok := symbol.value.(SymbolStructValue); value_ok {
+					construct_struct_field_symbol(&s, prefix, value, i)
+				}
+			case .Bit_Field:
+				if value, value_ok := symbol.value.(SymbolBitFieldValue); value_ok {
+					construct_bit_field_field_symbol(&s, prefix, value, i)
+				}
+			}
+			s.name = full_name
+			result := FuzzyResult {
+				symbol = s,
+				score  = score,
+			}
+
+			append(symbols, result)
+		}
+
+		if depth < max_depth && has_field_type {
+			traverse_nested_fields(index, field_type, full_name, matchers, symbols, depth + 1, max_depth, active)
+		}
+	}
+}
+
+@(private = "file")
 traverse_nested_fields :: proc(
 	index: ^MemoryIndex,
 	symbol: Symbol,
@@ -146,85 +215,33 @@ traverse_nested_fields :: proc(
 ) {
 	#partial switch v in symbol.value {
 	case SymbolStructValue:
-		if len(v.names) == 0 {
-			return
-		}
-		key := rawptr(raw_data(v.names))
-		if _, ok := active^[key]; ok {
-			return
-		}
-		active^[key] = {}
-		defer delete_key(active, key)
-
-		for name, i in v.names {
-			full_name := fmt.tprintf("%s.%s", prefix, name)
-
-			field_type: Symbol
-			has_field_type := false
-			if i < len(v.types) {
-				field_type, has_field_type = memory_index_resolve_field_type(index, symbol.pkg, v.types[i])
-			}
-
-			if score, ok := score_name(matchers, full_name); ok {
-				s := symbol
-				if has_field_type {
-					s = field_type
-				}
-				construct_struct_field_symbol(&s, prefix, v, i)
-				s.name = full_name
-				result := FuzzyResult {
-					symbol = s,
-					score  = score,
-				}
-
-				append(symbols, result)
-			}
-
-			if depth < max_depth && has_field_type {
-				traverse_nested_fields(index, field_type, full_name, matchers, symbols, depth + 1, max_depth, active)
-			}
-		}
-
+		traverse_nested_record(
+			index,
+			symbol,
+			prefix,
+			matchers,
+			symbols,
+			depth,
+			max_depth,
+			active,
+			v.names,
+			v.types,
+			.Struct,
+		)
 	case SymbolBitFieldValue:
-		if len(v.names) == 0 {
-			return
-		}
-		key := rawptr(raw_data(v.names))
-		if _, ok := active^[key]; ok {
-			return
-		}
-		active^[key] = {}
-		defer delete_key(active, key)
-
-		for name, i in v.names {
-			full_name := fmt.tprintf("%s.%s", prefix, name)
-
-			field_type: Symbol
-			has_field_type := false
-			if i < len(v.types) {
-				field_type, has_field_type = memory_index_resolve_field_type(index, symbol.pkg, v.types[i])
-			}
-
-			if score, ok := score_name(matchers, full_name); ok {
-				s := symbol
-				if has_field_type {
-					s = field_type
-				}
-				construct_bit_field_field_symbol(&s, prefix, v, i)
-				s.name = full_name
-				result := FuzzyResult {
-					symbol = s,
-					score  = score,
-				}
-
-				append(symbols, result)
-			}
-
-			if depth < max_depth && has_field_type {
-				traverse_nested_fields(index, field_type, full_name, matchers, symbols, depth + 1, max_depth, active)
-			}
-		}
-
+		traverse_nested_record(
+			index,
+			symbol,
+			prefix,
+			matchers,
+			symbols,
+			depth,
+			max_depth,
+			active,
+			v.names,
+			v.types,
+			.Bit_Field,
+		)
 	case SymbolGenericValue:
 		for name, i in v.field_names {
 			full_name := fmt.tprintf("%s.%s", prefix, name)

@@ -440,14 +440,7 @@ get_references :: proc(
 		}
 	}
 
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-		context.temp_allocator,
-	)
+	ast_context := make_document_ast_context(document)
 
 	position_context, ok := get_document_position_context(document, position, .Hover)
 	if !ok {

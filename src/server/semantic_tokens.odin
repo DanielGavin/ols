@@ -135,13 +135,7 @@ get_semantic_tokens :: proc(
 ) -> []SemanticToken {
 	spall.trace(#procedure, document.fullpath)
 
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-	)
+	ast_context := make_document_ast_context(document)
 	ast_context.current_package = ast_context.document_package
 
 	builder: SemanticTokenBuilder = {

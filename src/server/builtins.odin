@@ -86,7 +86,7 @@ check_builtin_proc_return_type :: proc(
 				if lit, _, ok := get_basic_lit_value(arg); ok {
 					candidate = lit
 				} else {
-					expr := get_complex_return_expr(ast_context, arg)
+					expr := get_number_return_expr(ast_context, arg)
 					if ident, ok := expr.derived.(^ast.Ident); ok {
 						switch ident.name {
 						case "f16":
@@ -103,7 +103,7 @@ check_builtin_proc_return_type :: proc(
 				}
 			}
 			if candidate != nil {
-				return convert_complex_candidate(candidate, is_mutable), true
+				return convert_number_candidate(candidate, is_mutable, "complex128"), true
 			}
 		case "quaternion":
 			candidate: ^ast.Basic_Lit
@@ -111,7 +111,7 @@ check_builtin_proc_return_type :: proc(
 				if lit, _, ok := get_basic_lit_value(arg); ok {
 					candidate = lit
 				} else {
-					expr := get_quaternion_return_expr(ast_context, arg)
+					expr := get_number_return_expr(ast_context, arg)
 					if ident, ok := expr.derived.(^ast.Ident); ok {
 						switch ident.name {
 						case "f16":
@@ -128,7 +128,7 @@ check_builtin_proc_return_type :: proc(
 				}
 			}
 			if candidate != nil {
-				return convert_quaternion_candidate(candidate, is_mutable), true
+				return convert_number_candidate(candidate, is_mutable, "quaternion256"), true
 			}
 		case "expand_values":
 			if len(call.args) != 1 {
@@ -266,17 +266,17 @@ convert_candidate :: proc(candidate: ^ast.Basic_Lit, is_mutable: bool) -> ^ast.E
 }
 
 @(private = "file")
-get_complex_return_expr :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> ^ast.Expr {
+get_number_return_expr :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> ^ast.Expr {
 	if v, ok := expr.derived.(^ast.Field_Value); ok {
-		return get_complex_return_expr(ast_context, v.value)
+		return get_number_return_expr(ast_context, v.value)
 	}
 	if ident, ok := expr.derived.(^ast.Ident); ok {
 		symbol := Symbol{}
 		if ok := internal_resolve_type_expression(ast_context, ident, &symbol); ok {
 			if v, ok := symbol.value.(SymbolBasicValue); ok {
 				return v.ident
-			} else if v, ok := symbol.value.(SymbolUntypedValue); ok {
-				// There isn't a token for `Complex` so we just set it to `f64` instead
+			} else if _, ok := symbol.value.(SymbolUntypedValue); ok {
+				// There isn't a token for `Complex`/`Quaternion` so use `f64` instead.
 				ident := new_type(ast.Ident, expr.pos, expr.end, context.temp_allocator)
 				ident.name = "f64"
 				return ident
@@ -287,42 +287,14 @@ get_complex_return_expr :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> ^a
 }
 
 @(private = "file")
-convert_complex_candidate :: proc(candidate: ^ast.Basic_Lit, is_mutable: bool) -> ^ast.Expr {
+convert_number_candidate :: proc(
+	candidate: ^ast.Basic_Lit,
+	is_mutable: bool,
+	type_name: string,
+) -> ^ast.Expr {
 	if is_mutable {
 		ident := new_type(ast.Ident, candidate.pos, candidate.end, context.temp_allocator)
-		ident.name = "complex128"
-		return ident
-	}
-
-	return candidate
-}
-
-@(private = "file")
-get_quaternion_return_expr :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> ^ast.Expr {
-	if v, ok := expr.derived.(^ast.Field_Value); ok {
-		return get_quaternion_return_expr(ast_context, v.value)
-	}
-	if ident, ok := expr.derived.(^ast.Ident); ok {
-		symbol := Symbol{}
-		if ok := internal_resolve_type_expression(ast_context, ident, &symbol); ok {
-			if v, ok := symbol.value.(SymbolBasicValue); ok {
-				return v.ident
-			} else if v, ok := symbol.value.(SymbolUntypedValue); ok {
-				// There isn't a token for `Quaternion` so we just set it to `quaternion256` instead
-				ident := new_type(ast.Ident, expr.pos, expr.end, context.temp_allocator)
-				ident.name = "f64"
-				return ident
-			}
-		}
-	}
-	return expr
-}
-
-@(private = "file")
-convert_quaternion_candidate :: proc(candidate: ^ast.Basic_Lit, is_mutable: bool) -> ^ast.Expr {
-	if is_mutable {
-		ident := new_type(ast.Ident, candidate.pos, candidate.end, context.temp_allocator)
-		ident.name = "quaternion256"
+		ident.name = type_name
 		return ident
 	}
 

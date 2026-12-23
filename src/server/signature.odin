@@ -93,13 +93,7 @@ get_signature_information :: proc(
 
 	signature_help: SignatureHelp
 
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-	)
+	ast_context := make_document_ast_context(document)
 
 	position_context, ok := get_document_position_context(document, position, .SignatureHelp)
 	if !ok {

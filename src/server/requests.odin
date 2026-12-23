@@ -38,6 +38,12 @@ make_response_message :: proc(id: RequestId, params: ResponseParams) -> Response
 	return ResponseMessage{jsonrpc = "2.0", id = id, result = params}
 }
 
+@(private = "file")
+send_response_params :: proc(params: ResponseParams, id: RequestId, writer: ^Writer) {
+	response := make_response_message(params = params, id = id)
+	send_response(response, writer)
+}
+
 make_response_message_error :: proc(id: RequestId, error: ResponseError) -> ResponseMessageError {
 	return ResponseMessageError{jsonrpc = "2.0", id = id, error = error}
 }
@@ -708,22 +714,31 @@ resolve_default_collections :: proc(config: ^common.Config, uri: common.Uri) {
 	log.info(config.collections)
 }
 
+@(private = "file")
+parse_request_params :: proc(
+	params: json.Value,
+	out: ^$T,
+	allocator := context.temp_allocator,
+) -> common.Error {
+	if _, ok := params.(json.Object); !ok {
+		return .ParseError
+	}
+	if unmarshal(params, out^, allocator) != nil {
+		return .ParseError
+	}
+	return .None
+}
+
 request_initialize :: proc(
 	params: json.Value,
 	id: RequestId,
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	initialize_params: RequestInitializeParams
 
-	if err := unmarshal(params, initialize_params, context.temp_allocator); err != nil {
-		return .ParseError
+	if err := parse_request_params(params, &initialize_params); err != .None {
+		return err
 	}
 
 	config.client_name = strings.clone(initialize_params.clientInfo.name)
@@ -992,11 +1007,18 @@ request_initialized :: proc(
 }
 
 request_shutdown :: proc(params: json.Value, id: RequestId, config: ^common.Config, writer: ^Writer) -> common.Error {
-	response := make_response_message(params = nil, id = id)
-
-	send_response(response, writer)
+	send_response_params(nil, id, writer)
 
 	return .None
+}
+
+@(private = "file")
+send_locations_response :: proc(locations: []common.Location, id: RequestId, writer: ^Writer) {
+	if len(locations) == 1 {
+		send_response_params(locations[0], id, writer)
+	} else {
+		send_response_params(locations, id, writer)
+	}
 }
 
 request_definition :: proc(
@@ -1005,16 +1027,10 @@ request_definition :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	definition_params: TextDocumentPositionParams
 
-	if unmarshal(params, definition_params, context.temp_allocator) != nil {
-		return .ParseError
+	if err := parse_request_params(params, &definition_params); err != .None {
+		return err
 	}
 
 	document := document_get(definition_params.textDocument.uri)
@@ -1029,13 +1045,7 @@ request_definition :: proc(
 		log.warn("Failed to get definition location")
 	}
 
-	if len(locations) == 1 {
-		response := make_response_message(params = locations[0], id = id)
-		send_response(response, writer)
-	} else {
-		response := make_response_message(params = locations, id = id)
-		send_response(response, writer)
-	}
+	send_locations_response(locations, id, writer)
 
 	return .None
 }
@@ -1046,16 +1056,10 @@ request_type_definition :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	definition_params: TextDocumentPositionParams
 
-	if unmarshal(params, definition_params, context.temp_allocator) != nil {
-		return .ParseError
+	if err := parse_request_params(params, &definition_params); err != .None {
+		return err
 	}
 
 	document := document_get(definition_params.textDocument.uri)
@@ -1069,13 +1073,7 @@ request_type_definition :: proc(
 		log.warn("Failed to get type definition location")
 	}
 
-	if len(locations) == 1 {
-		response := make_response_message(params = locations[0], id = id)
-		send_response(response, writer)
-	} else {
-		response := make_response_message(params = locations, id = id)
-		send_response(response, writer)
-	}
+	send_locations_response(locations, id, writer)
 
 	return .None
 }
@@ -1093,8 +1091,7 @@ request_completion :: proc(
 	}
 
 	if !config.enable_completions {
-		response := make_response_message(params = CompletionList{}, id = id)
-		send_response(response, writer)
+		send_response_params(CompletionList{}, id, writer)
 		return .None
 	}
 
@@ -1118,9 +1115,7 @@ request_completion :: proc(
 		return .InternalError
 	}
 
-	response := make_response_message(params = list, id = id)
-
-	send_response(response, writer)
+	send_response_params(list, id, writer)
 
 	return .None
 }
@@ -1131,16 +1126,12 @@ request_signature_help :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	signature_params: SignatureHelpParams
 
-	if unmarshal(params, signature_params, context.temp_allocator) != nil {
-		return .ParseError
+	ok: bool
+
+	if err := parse_request_params(params, &signature_params); err != .None {
+		return err
 	}
 
 	document := document_get(signature_params.textDocument.uri)
@@ -1157,11 +1148,9 @@ request_signature_help :: proc(
 	}
 
 	if len(help.signatures) == 0 {
-		response := make_response_message(params = nil, id = id)
-		send_response(response, writer)
+		send_response_params(nil, id, writer)
 	} else {
-		response := make_response_message(params = help, id = id)
-		send_response(response, writer)
+		send_response_params(help, id, writer)
 	}
 
 
@@ -1174,16 +1163,12 @@ request_format_document :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	format_params: DocumentFormattingParams
 
-	if unmarshal(params, format_params, context.temp_allocator) != nil {
-		return .ParseError
+	ok: bool
+
+	if err := parse_request_params(params, &format_params); err != .None {
+		return err
 	}
 
 	document := document_get(format_params.textDocument.uri)
@@ -1199,9 +1184,7 @@ request_format_document :: proc(
 		return .InternalError
 	}
 
-	response := make_response_message(params = edit, id = id)
-
-	send_response(response, writer)
+	send_response_params(edit, id, writer)
 
 	return .None
 }
@@ -1272,16 +1255,10 @@ notification_did_change :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	change_params: DidChangeTextDocumentParams
 
-	if unmarshal(params, change_params, context.temp_allocator) != nil {
-		return .ParseError
+	if err := parse_request_params(params, &change_params); err != .None {
+		return err
 	}
 
 	if err := document_apply_changes(
@@ -1319,16 +1296,10 @@ notification_did_close :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	close_params: DidCloseTextDocumentParams
 
-	if unmarshal(params, close_params, context.temp_allocator) != nil {
-		return .ParseError
+	if err := parse_request_params(params, &close_params); err != .None {
+		return err
 	}
 
 	if n := document_close(close_params.textDocument.uri); n != nil {
@@ -1344,16 +1315,12 @@ notification_did_save :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	save_params: DidSaveTextDocumentParams
 
-	if unmarshal(params, save_params, context.temp_allocator) != nil {
-		return .ParseError
+	ok: bool
+
+	if err := parse_request_params(params, &save_params); err != .None {
+		return err
 	}
 
 	uri: common.Uri
@@ -1395,16 +1362,10 @@ request_semantic_token_full :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	semantic_params: SemanticTokensParams
 
-	if unmarshal(params, semantic_params, context.temp_allocator) != nil {
-		return .ParseError
+	if err := parse_request_params(params, &semantic_params); err != .None {
+		return err
 	}
 
 	document := document_get(semantic_params.textDocument.uri)
@@ -1430,9 +1391,7 @@ request_semantic_token_full :: proc(
 		tokens_params = semantic_tokens_to_response_params(tokens)
 	}
 
-	response := make_response_message(params = tokens_params, id = id)
-
-	send_response(response, writer)
+	send_response_params(tokens_params, id, writer)
 
 	return .None
 }
@@ -1473,9 +1432,7 @@ request_semantic_token_range :: proc(
 		tokens_params = semantic_tokens_to_response_params(tokens)
 	}
 
-	response := make_response_message(params = tokens_params, id = id)
-
-	send_response(response, writer)
+	send_response_params(tokens_params, id, writer)
 
 	return .None
 }
@@ -1486,16 +1443,10 @@ request_document_symbols :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	symbol_params: DocumentSymbolParams
 
-	if unmarshal(params, symbol_params, context.temp_allocator) != nil {
-		return .ParseError
+	if err := parse_request_params(params, &symbol_params); err != .None {
+		return err
 	}
 
 	document := document_get(symbol_params.textDocument.uri)
@@ -1506,24 +1457,18 @@ request_document_symbols :: proc(
 
 	symbols := get_document_symbols(document)
 
-	response := make_response_message(params = symbols, id = id)
-
-	send_response(response, writer)
+	send_response_params(symbols, id, writer)
 
 	return .None
 }
 
 request_hover :: proc(params: json.Value, id: RequestId, config: ^common.Config, writer: ^Writer) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	hover_params: HoverParams
 
-	if unmarshal(params, hover_params, context.temp_allocator) != nil {
-		return .ParseError
+	ok: bool
+
+	if err := parse_request_params(params, &hover_params); err != .None {
+		return err
 	}
 
 	document := document_get(hover_params.textDocument.uri)
@@ -1541,11 +1486,9 @@ request_hover :: proc(params: json.Value, id: RequestId, config: ^common.Config,
 	}
 
 	if valid {
-		response := make_response_message(params = hover, id = id)
-		send_response(response, writer)
+		send_response_params(hover, id, writer)
 	} else {
-		response := make_response_message(params = nil, id = id)
-		send_response(response, writer)
+		send_response_params(nil, id, writer)
 	}
 
 	return .None
@@ -1574,8 +1517,7 @@ request_inlay_hint :: proc(
 	hints, hints_ok := get_inlay_hints(document, inlay_params.range, symbols, config)
 	if !hints_ok do return .InternalError
 
-	response := make_response_message(params = hints, id = id)
-	send_response(response, writer)
+	send_response_params(hints, id, writer)
 
 	return .None
 }
@@ -1588,22 +1530,16 @@ request_document_links :: proc(
 ) -> common.Error {
 	if !config.enable_document_links {
 		links: []DocumentLink
-		response := make_response_message(params = links, id = id)
-
-		send_response(response, writer)
+		send_response_params(links, id, writer)
 		return .None
-	}
-
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
 	}
 
 	link_params: DocumentLinkParams
 
-	if unmarshal(params, link_params, context.temp_allocator) != nil {
-		return .ParseError
+	ok: bool
+
+	if err := parse_request_params(params, &link_params); err != .None {
+		return err
 	}
 
 	document := document_get(link_params.textDocument.uri)
@@ -1619,9 +1555,7 @@ request_document_links :: proc(
 		return .InternalError
 	}
 
-	response := make_response_message(params = links, id = id)
-
-	send_response(response, writer)
+	send_response_params(links, id, writer)
 
 	return .None
 }
@@ -1632,16 +1566,10 @@ request_prepare_rename :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	rename_param: PrepareRenameParams
 
-	if unmarshal(params, rename_param, context.temp_allocator) != nil {
-		return .ParseError
+	if err := parse_request_params(params, &rename_param); err != .None {
+		return err
 	}
 
 	document := document_get(rename_param.textDocument.uri)
@@ -1651,11 +1579,9 @@ request_prepare_rename :: proc(
 	}
 
 	if range, ok := get_prepare_rename(document, rename_param.position); ok {
-		response := make_response_message(params = range, id = id)
-		send_response(response, writer)
+		send_response_params(range, id, writer)
 	} else {
-		response := make_response_message(params = nil, id = id)
-		send_response(response, writer)
+		send_response_params(nil, id, writer)
 	}
 
 	return .None
@@ -1687,9 +1613,7 @@ request_rename :: proc(params: json.Value, id: RequestId, config: ^common.Config
 		return .InternalError
 	}
 
-	response := make_response_message(params = workspace_edit, id = id)
-
-	send_response(response, writer)
+	send_response_params(workspace_edit, id, writer)
 
 	return .None
 }
@@ -1735,9 +1659,7 @@ request_references :: proc(
 		return .InternalError
 	}
 
-	response := make_response_message(params = locations, id = id)
-
-	send_response(response, writer)
+	send_response_params(locations, id, writer)
 
 	return .None
 }
@@ -1748,16 +1670,12 @@ request_highlights :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	highlight_param: HighlightParams
 
-	if unmarshal(params, highlight_param, context.temp_allocator) != nil {
-		return .ParseError
+	ok: bool
+
+	if err := parse_request_params(params, &highlight_param); err != .None {
+		return err
 	}
 
 	document := document_get(highlight_param.textDocument.uri)
@@ -1778,9 +1696,7 @@ request_highlights :: proc(
 		append(&highlights, DocumentHighlight{kind = .Text, range = location.range})
 	}
 
-	response := make_response_message(params = highlights[:], id = id)
-
-	send_response(response, writer)
+	send_response_params(highlights[:], id, writer)
 
 	return .None
 }
@@ -1791,16 +1707,12 @@ request_code_action :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	code_action_params: CodeActionParams
 
-	if unmarshal(params, code_action_params, context.temp_allocator) != nil {
-		return .ParseError
+	ok: bool
+
+	if err := parse_request_params(params, &code_action_params); err != .None {
+		return err
 	}
 
 	document := document_get(code_action_params.textDocument.uri)
@@ -1814,9 +1726,7 @@ request_code_action :: proc(
 	if !ok {
 		return .InternalError
 	}
-	response := make_response_message(params = code_actions, id = id)
-
-	send_response(response, writer)
+	send_response_params(code_actions, id, writer)
 
 	return .None
 }
@@ -1827,16 +1737,10 @@ notification_did_change_watched_files :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	did_change_watched_files_params: DidChangeWatchedFilesParams
 
-	if unmarshal(params, did_change_watched_files_params, context.temp_allocator) != nil {
-		return .ParseError
+	if err := parse_request_params(params, &did_change_watched_files_params); err != .None {
+		return err
 	}
 
 	package_aliases_changed := false
@@ -1879,16 +1783,10 @@ notification_workspace_did_change_configuration :: proc(
 		return .None
 	}
 
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	workspace_config_params: DidChangeConfigurationParams
 
-	if unmarshal(params, workspace_config_params, context.temp_allocator) != nil {
-		return .ParseError
+	if err := parse_request_params(params, &workspace_config_params); err != .None {
+		return err
 	}
 
 	previous_skip_hidden_paths := config.enable_auto_import_skip_hidden_paths
@@ -1913,16 +1811,12 @@ request_workspace_symbols :: proc(
 	config: ^common.Config,
 	writer: ^Writer,
 ) -> common.Error {
-	params_object, ok := params.(json.Object)
-
-	if !ok {
-		return .ParseError
-	}
-
 	workspace_symbol_params: WorkspaceSymbolParams
 
-	if unmarshal(params, workspace_symbol_params, context.temp_allocator) != nil {
-		return .ParseError
+	ok: bool
+
+	if err := parse_request_params(params, &workspace_symbol_params); err != .None {
+		return err
 	}
 
 	symbols: []WorkspaceSymbol
@@ -1932,9 +1826,7 @@ request_workspace_symbols :: proc(
 		return .InternalError
 	}
 
-	response := make_response_message(params = symbols, id = id)
-
-	send_response(response, writer)
+	send_response_params(symbols, id, writer)
 
 	return .None
 }

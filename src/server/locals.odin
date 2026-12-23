@@ -647,6 +647,33 @@ get_locals_block_stmt :: proc(
 	}
 }
 
+@(private = "file")
+store_using_selector_locals :: proc(
+	ast_context: ^AstContext,
+	expr: ^ast.Expr,
+	names: []string,
+	types: []^ast.Expr,
+) {
+	for name, i in names {
+		selector := new_type(ast.Selector_Expr, types[i].pos, types[i].end, ast_context.allocator)
+		selector.expr = expr
+		selector.field = new_type(ast.Ident, types[i].pos, types[i].end, ast_context.allocator)
+		selector.field.name = name
+		store_local(
+			ast_context,
+			expr,
+			selector,
+			0,
+			name,
+			false,
+			ast_context.non_mutable_only,
+			{.Mutable},
+			"",
+			false,
+		)
+	}
+}
+
 get_locals_using :: proc(expr: ^ast.Expr, ast_context: ^AstContext) {
 	if symbol, expr, ok := unwrap_procedure_until_struct_bit_field_or_package(ast_context, expr); ok {
 		#partial switch v in symbol.value {
@@ -655,43 +682,9 @@ get_locals_using :: proc(expr: ^ast.Expr, ast_context: ^AstContext) {
 				add_using(ast_context, ident.name, symbol.pkg)
 			}
 		case SymbolStructValue:
-			for name, i in v.names {
-				selector := new_type(ast.Selector_Expr, v.types[i].pos, v.types[i].end, ast_context.allocator)
-				selector.expr = expr
-				selector.field = new_type(ast.Ident, v.types[i].pos, v.types[i].end, ast_context.allocator)
-				selector.field.name = name
-				store_local(
-					ast_context,
-					expr,
-					selector,
-					0,
-					name,
-					false,
-					ast_context.non_mutable_only,
-					{.Mutable},
-					"",
-					false,
-				)
-			}
+			store_using_selector_locals(ast_context, expr, v.names, v.types)
 		case SymbolBitFieldValue:
-			for name, i in v.names {
-				selector := new_type(ast.Selector_Expr, v.types[i].pos, v.types[i].end, ast_context.allocator)
-				selector.expr = expr
-				selector.field = new_type(ast.Ident, v.types[i].pos, v.types[i].end, ast_context.allocator)
-				selector.field.name = name
-				store_local(
-					ast_context,
-					expr,
-					selector,
-					0,
-					name,
-					false,
-					ast_context.non_mutable_only,
-					{.Mutable},
-					"",
-					false,
-				)
-			}
+			store_using_selector_locals(ast_context, expr, v.names, v.types)
 		}
 	}
 }
@@ -774,6 +767,48 @@ get_locals_for_range_stmt :: proc(
 	get_locals_range_vals(file, stmt.vals, stmt.expr, stmt.body, ast_context, document_position)
 }
 
+@(private = "file")
+Range_Local_Rhs :: enum {
+	Given,
+	Int,
+	Rune,
+}
+
+@(private = "file")
+store_range_local :: proc(
+	ast_context: ^AstContext,
+	value: ^ast.Expr,
+	rhs: ^ast.Expr,
+	pkg: string,
+	rhs_kind := Range_Local_Rhs.Given,
+) {
+	ident, ok := unwrap_ident(value)
+	if !ok {
+		return
+	}
+
+	resolved_rhs := rhs
+	#partial switch rhs_kind {
+	case .Int:
+		resolved_rhs = make_int_ast(ast_context, ident.pos, ident.end)
+	case .Rune:
+		resolved_rhs = make_rune_ast(ast_context, ident.pos, ident.end)
+	}
+
+	store_local(
+		ast_context,
+		ident,
+		resolved_rhs,
+		ident.pos.offset,
+		ident.name,
+		ast_context.non_mutable_only,
+		false,
+		{.Mutable},
+		pkg,
+		false,
+	)
+}
+
 get_locals_range_vals :: proc(
 	file: ast.File,
 	vals: []^ast.Expr,
@@ -798,18 +833,7 @@ get_locals_range_vals :: proc(
 							type_expr = expr
 						}
 					}
-					store_local(
-						ast_context,
-						ident,
-						type_expr,
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						"",
-						false,
-					)
+					store_range_local(ast_context, vals[0], type_expr, "")
 				}
 			}
 		}
@@ -834,309 +858,96 @@ get_locals_range_vals :: proc(
 			get_generic_assignment(file, expr, ast_context, &results, &calls, {}, false)
 			if len(results) > 0 {
 				for val, i in vals {
-					if ident, ok := unwrap_ident(val); ok {
-						result_i := min(len(results) - 1, i)
-						store_local(
-							ast_context,
-							ident,
-							results[result_i],
-							ident.pos.offset,
-							ident.name,
-							ast_context.non_mutable_only,
-							false,
-							{.Mutable},
-							get_package_from_node(results[result_i]^), // TODO: this may need to be used everywhere
-							false,
-						)
-					}
+					result_i := min(len(results) - 1, i)
+					store_range_local(
+						ast_context,
+						val,
+						results[result_i],
+						get_package_from_node(results[result_i]^), // TODO: this may need to be used everywhere
+					)
 				}
 			}
 		case SymbolUntypedValue:
-			if len(vals) >= 1 {
-				if ident, ok := unwrap_ident(vals[0]); ok {
-					if v.type == .String {
-						store_local(
-							ast_context,
-							ident,
-							make_rune_ast(ast_context, ident.pos, ident.end),
-							ident.pos.offset,
-							ident.name,
-							ast_context.non_mutable_only,
-							false,
-							{.Mutable},
-							symbol.pkg,
-							false,
-						)
-					}
+			if v.type == .String {
+				if len(vals) >= 1 {
+					store_range_local(ast_context, vals[0], nil, symbol.pkg, .Rune)
 				}
-			}
-			if len(vals) >= 2 {
-				if ident, ok := unwrap_ident(vals[1]); ok {
-					if v.type == .String {
-						store_local(
-							ast_context,
-							ident,
-							make_int_ast(ast_context, ident.pos, ident.end),
-							ident.pos.offset,
-							ident.name,
-							ast_context.non_mutable_only,
-							false,
-							{.Mutable},
-							symbol.pkg,
-							false,
-						)
-					}
+				if len(vals) >= 2 {
+					store_range_local(ast_context, vals[1], nil, symbol.pkg, .Int)
 				}
 			}
 		case SymbolBasicValue:
-			if len(vals) >= 1 {
-				if ident, ok := unwrap_ident(vals[0]); ok {
-					if v.ident.name == "string" || v.ident.name == "string16" {
-						store_local(
-							ast_context,
-							ident,
-							make_rune_ast(ast_context, ident.pos, ident.end),
-							ident.pos.offset,
-							ident.name,
-							ast_context.non_mutable_only,
-							false,
-							{.Mutable},
-							symbol.pkg,
-							false,
-						)
-					}
-				}
+			is_string: bool
+			if v.ident != nil {
+				is_string = v.ident.name == "string" || v.ident.name == "string16"
 			}
-			if len(vals) >= 2 {
-				if ident, ok := unwrap_ident(vals[1]); ok {
-					if v.ident.name == "string" || v.ident.name == "string16" {
-						store_local(
-							ast_context,
-							ident,
-							make_int_ast(ast_context, ident.pos, ident.end),
-							ident.pos.offset,
-							ident.name,
-							ast_context.non_mutable_only,
-							false,
-							{.Mutable},
-							symbol.pkg,
-							false,
-						)
-					}
+			if is_string {
+				if len(vals) >= 1 {
+					store_range_local(ast_context, vals[0], nil, symbol.pkg, .Rune)
+				}
+				if len(vals) >= 2 {
+					store_range_local(ast_context, vals[1], nil, symbol.pkg, .Int)
 				}
 			}
 		case SymbolMapValue:
 			if len(vals) >= 1 {
-				if ident, ok := unwrap_ident(vals[0]); ok {
-					store_local(
-						ast_context,
-						ident,
-						v.key,
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						symbol.pkg,
-						false,
-					)
-				}
+				store_range_local(ast_context, vals[0], v.key, symbol.pkg)
 			}
 			if len(vals) >= 2 {
-				if ident, ok := unwrap_ident(vals[1]); ok {
-					value := v.value
-					if unary, ok := vals[1].derived.(^ast.Unary_Expr); ok {
-						value = make_pointer_ast(ast_context, v.value)
-					}
-					store_local(
-						ast_context,
-						ident,
-						value,
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						symbol.pkg,
-						false,
-					)
+				value := v.value
+				if _, is_unary := vals[1].derived.(^ast.Unary_Expr); is_unary {
+					value = make_pointer_ast(ast_context, v.value)
 				}
+				store_range_local(ast_context, vals[1], value, symbol.pkg)
 			}
 		case SymbolDynamicArrayValue:
 			if len(vals) >= 1 {
-				if ident, ok := unwrap_ident(vals[0]); ok {
-					store_local(
-						ast_context,
-						ident,
-						v.expr,
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						symbol.pkg,
-						false,
-					)
-				}
+				store_range_local(ast_context, vals[0], v.expr, symbol.pkg)
 			}
 			if len(vals) >= 2 {
-				if ident, ok := unwrap_ident(vals[1]); ok {
-					store_local(
-						ast_context,
-						ident,
-						make_int_ast(ast_context, ident.pos, ident.end),
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						symbol.pkg,
-						false,
-					)
-				}
+				store_range_local(ast_context, vals[1], nil, symbol.pkg, .Int)
 			}
 		case SymbolFixedArrayValue:
 			if len(vals) >= 1 {
-				if ident, ok := unwrap_ident(vals[0]); ok {
-					store_local(
-						ast_context,
-						ident,
-						v.expr,
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						symbol.pkg,
-						false,
-					)
-				}
+				store_range_local(ast_context, vals[0], v.expr, symbol.pkg)
 			}
-
 			if len(vals) >= 2 {
-				if ident, ok := unwrap_ident(vals[1]); ok {
+				if _, is_ident := unwrap_ident(vals[1]); is_ident {
 					pkg := symbol.pkg
-					rhs: ^ast.Expr = make_int_ast(ast_context, ident.pos, ident.end)
+					rhs: ^ast.Expr
+					rhs_kind := Range_Local_Rhs.Int
 
-					//Look for enumarated arrays
+					// Look for enumerated arrays
 					if len_symbol, ok := resolve_type_expression(ast_context, v.len); ok {
 						if _, is_enum := len_symbol.value.(SymbolEnumValue); is_enum {
 							pkg = len_symbol.pkg
 							rhs = v.len
+							rhs_kind = .Given
 						}
 					}
-					store_local(
-						ast_context,
-						ident,
-						rhs,
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						pkg,
-						false,
-					)
+					store_range_local(ast_context, vals[1], rhs, pkg, rhs_kind)
 				}
 			}
 		case SymbolSliceValue:
 			if len(vals) >= 1 {
-				if ident, ok := unwrap_ident(vals[0]); ok {
-					store_local(
-						ast_context,
-						ident,
-						v.expr,
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						symbol.pkg,
-						false,
-					)
-				}
+				store_range_local(ast_context, vals[0], v.expr, symbol.pkg)
 			}
 			if len(vals) >= 2 {
-				if ident, ok := unwrap_ident(vals[1]); ok {
-					store_local(
-						ast_context,
-						ident,
-						make_int_ast(ast_context, ident.pos, ident.end),
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						symbol.pkg,
-						false,
-					)
-				}
+				store_range_local(ast_context, vals[1], nil, symbol.pkg, .Int)
 			}
 		case SymbolBitSetValue:
 			if len(vals) >= 1 {
-				if ident, ok := unwrap_ident(vals[0]); ok {
-					store_local(
-						ast_context,
-						ident,
-						v.expr,
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						symbol.pkg,
-						false,
-					)
-				}
+				store_range_local(ast_context, vals[0], v.expr, symbol.pkg)
 			}
 			if len(vals) >= 2 {
-				if ident, ok := unwrap_ident(vals[1]); ok {
-					store_local(
-						ast_context,
-						ident,
-						make_int_ast(ast_context, ident.pos, ident.end),
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						symbol.pkg,
-						false,
-					)
-				}
+				store_range_local(ast_context, vals[1], nil, symbol.pkg, .Int)
 			}
 		case SymbolEnumValue:
 			if len(vals) >= 1 {
-				if ident, ok := unwrap_ident(vals[0]); ok {
-					store_local(
-						ast_context,
-						ident,
-						expr,
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						symbol.pkg,
-						false,
-					)
-				}
+				store_range_local(ast_context, vals[0], expr, symbol.pkg)
 			}
 			if len(vals) >= 2 {
-				if ident, ok := unwrap_ident(vals[1]); ok {
-					store_local(
-						ast_context,
-						ident,
-						make_int_ast(ast_context, ident.pos, ident.end),
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						symbol.pkg,
-						false,
-					)
-				}
+				store_range_local(ast_context, vals[1], nil, symbol.pkg, .Int)
 			}
 		}
 	}

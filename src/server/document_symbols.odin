@@ -8,13 +8,7 @@ import "src:spall"
 get_document_symbols :: proc(document: ^Document) -> []DocumentSymbol {
 	spall.trace(#procedure, document.fullpath)
 
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-	)
+	ast_context := make_document_ast_context(document)
 
 	get_globals(document.ast, &ast_context)
 

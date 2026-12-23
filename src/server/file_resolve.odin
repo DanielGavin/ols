@@ -67,14 +67,7 @@ resolve_entire_file_internal :: proc(
 	}
 
 	cancelled := false
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-		allocator,
-	)
+	ast_context := make_document_ast_context(document, allocator)
 
 	position_context: DocumentPositionContext
 	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)
@@ -118,14 +111,7 @@ resolve_entire_file_for_references :: proc(
 ) -> (symbols: SymbolAndNodeMap) {
 	spall.trace(#procedure, document.fullpath)
 
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-		allocator,
-	)
+	ast_context := make_document_ast_context(document, allocator)
 
 	position_context: DocumentPositionContext
 	position_context.functions = make([dynamic]^ast.Proc_Lit, context.temp_allocator)

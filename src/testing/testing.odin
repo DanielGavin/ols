@@ -699,6 +699,67 @@ expect_hover_contains :: proc(t: ^testing.T, src: ^Source, expect_substring: str
 	}
 }
 
+@(private)
+location_matches :: proc(a, e: common.Location) -> bool {
+	if e.uri != "" {
+		return a.range == e.range && a.uri == e.uri
+	}
+	return a.range == e.range
+}
+
+@(private)
+expect_locations_result :: proc(
+	t: ^testing.T,
+	src: ^Source,
+	locations, expect_locations: []common.Location,
+	no_results_message: string,
+	kind: string,
+	equals: proc(a, e: common.Location) -> bool,
+	got_results: bool,
+) {
+	if !got_results && len(expect_locations) > 0 {
+		log.error(no_results_message)
+		return
+	}
+
+	extra_expected, extra_locations, all_good := compare_expected_slice_set(
+		locations,
+		expect_locations,
+		equals = equals,
+	)
+	if all_good do return
+
+	sb := strings.builder_make()
+
+	if len(extra_expected) > 0 {
+		strings.write_rune(&sb, '\n')
+		strings.write_int(&sb, len(extra_expected))
+		strings.write_string(&sb, " ")
+		strings.write_string(&sb, kind)
+		strings.write_string(&sb, " expected but not reported:\n")
+		for i in extra_expected {
+			loc := expect_locations[i]
+			if loc.uri == "" {
+				loc.uri = "test/main.odin"
+			}
+			strings.write_string(&sb, source_location_display(src^, loc, before=ANSI_RED_BG))
+		}
+	}
+
+	if len(extra_locations) > 0 {
+		strings.write_rune(&sb, '\n')
+		strings.write_int(&sb, len(extra_locations))
+		strings.write_string(&sb, " ")
+		strings.write_string(&sb, kind)
+		strings.write_string(&sb, " reported but not expected:\n")
+		for i in extra_locations {
+			strings.write_string(&sb, source_location_display(src^, locations[i], before=ANSI_GREEN_BG))
+		}
+	}
+
+	log.error(strings.to_string(sb))
+}
+
 expect_definition_locations :: proc(t: ^testing.T, src: ^Source, expect_locations: []common.Location) {
 	spall.trace(#procedure)
 
@@ -708,51 +769,16 @@ expect_definition_locations :: proc(t: ^testing.T, src: ^Source, expect_location
 	defer teardown(src)
 
 	locations, ok := server.get_definition_location(src.document, cursor, &test_config)
-	if !ok && len(expect_locations) > 0 {
-		log.error("No definitions found.")
-		return
-	}
-
-	extra_expected, extra_locations, all_good := compare_expected_slice_set(
-		locations, expect_locations, equals = proc (a, e: common.Location) -> bool {
-			if e.uri != "" {
-				if a.range == e.range && a.uri == e.uri {
-					return true
-				}
-			} else if a.range == e.range {
-				return true
-			}
-			return false
-	})
-	if all_good do return
-
-	sb := strings.builder_make()
-
-	if len(extra_expected) > 0 {
-		strings.write_rune(&sb, '\n')
-		strings.write_int(&sb, len(extra_expected))
-		strings.write_string(&sb,  " Definition(s) expected but not reported:\n")
-		for i in extra_expected {
-			loc := expect_locations[i]
-			if loc.uri == "" {
-				loc.uri = "test/main.odin"
-			}
-			strings.write_string(&sb,
-				source_location_display(src^, loc, before=ANSI_RED_BG))
-		}
-	}
-
-	if len(extra_locations) > 0 {
-		strings.write_rune(&sb, '\n')
-		strings.write_int(&sb, len(extra_locations))
-		strings.write_string(&sb,  " Definition(s) reported but not expected:\n")
-		for i in extra_locations {
-			strings.write_string(&sb,
-				source_location_display(src^, locations[i], before=ANSI_GREEN_BG))
-		}
-	}
-
-	log.error(strings.to_string(sb))
+	expect_locations_result(
+		t,
+		src,
+		locations,
+		expect_locations,
+		"No definitions found.",
+		"Definition(s)",
+		location_matches,
+		ok,
+	)
 }
 
 expect_type_definition_locations :: proc(t: ^testing.T, src: ^Source, expect_locations: []common.Location) {
@@ -764,51 +790,16 @@ expect_type_definition_locations :: proc(t: ^testing.T, src: ^Source, expect_loc
 	defer teardown(src)
 
 	locations, ok := server.get_type_definition_locations(src.document, cursor)
-	if !ok && len(expect_locations) > 0 {
-		log.error("No type definitions found.")
-		return
-	}
-
-	extra_expected, extra_locations, all_good := compare_expected_slice_set(
-		locations, expect_locations, equals = proc (a, e: common.Location) -> bool {
-			if e.uri != "" {
-				if a.range == e.range && a.uri == e.uri {
-					return true
-				}
-			} else if a.range == e.range {
-				return true
-			}
-			return false
-	})
-	if all_good do return
-
-	sb := strings.builder_make()
-
-	if len(extra_expected) > 0 {
-		strings.write_rune(&sb, '\n')
-		strings.write_int(&sb, len(extra_expected))
-		strings.write_string(&sb,  " Type definition(s) expected but not reported:\n")
-		for i in extra_expected {
-			loc := expect_locations[i]
-			if loc.uri == "" {
-				loc.uri = "test/main.odin"
-			}
-			strings.write_string(&sb,
-				source_location_display(src^, loc, before=ANSI_RED_BG))
-		}
-	}
-
-	if len(extra_locations) > 0 {
-		strings.write_rune(&sb, '\n')
-		strings.write_int(&sb, len(extra_locations))
-		strings.write_string(&sb,  " Type definition(s) reported but not expected:\n")
-		for i in extra_locations {
-			strings.write_string(&sb,
-				source_location_display(src^, locations[i], before=ANSI_GREEN_BG))
-		}
-	}
-
-	log.error(strings.to_string(sb))
+	expect_locations_result(
+		t,
+		src,
+		locations,
+		expect_locations,
+		"No type definitions found.",
+		"Type definition(s)",
+		location_matches,
+		ok,
+	)
 }
 
 expect_reference_locations :: proc(
@@ -825,42 +816,16 @@ expect_reference_locations :: proc(
 	defer teardown(src)
 
 	locations, got_references := server.get_references(src.document, cursor, include_declaration = include_declaration)
-	if !got_references && len(expect_locations) > 0 {
-		log.error("No references found.")
-		return
-	}
-
-	extra_expected, extra_locations, all_good := compare_expected_slice_set(locations, expect_locations,
-	                                                                        equals = proc (a, b: common.Location) -> bool {return a.range == b.range})
-	if all_good do return
-
-	sb := strings.builder_make()
-
-	if len(extra_expected) > 0 {
-		strings.write_rune(&sb, '\n')
-		strings.write_int(&sb, len(extra_expected))
-		strings.write_string(&sb,  " Reference(s) expected but not reported:\n")
-		for i in extra_expected {
-			loc := expect_locations[i]
-			if loc.uri == "" {
-				loc.uri = "test/main.odin"
-			}
-			strings.write_string(&sb,
-				source_location_display(src^, loc, before=ANSI_RED_BG))
-		}
-	}
-
-	if len(extra_locations) > 0 {
-		strings.write_rune(&sb, '\n')
-		strings.write_int(&sb, len(extra_locations))
-		strings.write_string(&sb,  " Reference(s) reported but not expected:\n")
-		for i in extra_locations {
-			strings.write_string(&sb,
-				source_location_display(src^, locations[i], before=ANSI_GREEN_BG))
-		}
-	}
-
-	log.error(strings.to_string(sb))
+	expect_locations_result(
+		t,
+		src,
+		locations,
+		expect_locations,
+		"No references found.",
+		"Reference(s)",
+		proc(a, e: common.Location) -> bool { return a.range == e.range },
+		got_references,
+	)
 }
 
 expect_prepare_rename_range :: proc(t: ^testing.T, src: ^Source, expect_range: common.Range) {

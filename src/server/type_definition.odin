@@ -23,6 +23,37 @@ append_symbol_to_locations :: proc(locations: ^[dynamic]common.Location, documen
 	append(locations, location)
 }
 
+@(private = "file")
+append_field_type_location :: proc(
+	ast_context: ^AstContext,
+	document: ^Document,
+	symbol: Symbol,
+	field: string,
+	locations: ^[dynamic]common.Location,
+) -> bool {
+	#partial switch v in symbol.value {
+	case SymbolStructValue:
+		for name, i in v.names {
+			if name == field {
+				if field_symbol, ok := resolve_location_type_expression(ast_context, v.types[i]); ok {
+					append_symbol_to_locations(locations, document, field_symbol)
+					return true
+				}
+			}
+		}
+	case SymbolBitFieldValue:
+		for name, i in v.names {
+			if name == field {
+				if field_symbol, ok := resolve_type_expression(ast_context, v.types[i]); ok {
+					append_symbol_to_locations(locations, document, field_symbol)
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 get_type_definition_locations :: proc(document: ^Document, position: common.Position) -> ([]common.Location, bool) {
 	uri: string
 	locations := make([dynamic]common.Location, context.temp_allocator)
@@ -34,13 +65,7 @@ get_type_definition_locations :: proc(document: ^Document, position: common.Posi
 		return {}, false
 	}
 
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-	)
+	ast_context := make_document_ast_context(document)
 
 	ast_context.position_hint = position_context.hint
 
@@ -63,26 +88,9 @@ get_type_definition_locations :: proc(document: ^Document, position: common.Posi
 		if position_context.comp_lit != nil {
 			if comp_symbol, ok := resolve_comp_literal(&ast_context, &position_context); ok {
 				if field, ok := position_context.field_value.field.derived.(^ast.Ident); ok {
-					if position_in_node(field, position_context.position) {
-						if v, ok := comp_symbol.value.(SymbolStructValue); ok {
-							for name, i in v.names {
-								if name == field.name {
-									if symbol, ok := resolve_location_type_expression(&ast_context, v.types[i]); ok {
-										append_symbol_to_locations(&locations, document, symbol)
-										return locations[:], true
-									}
-								}
-							}
-						}
-					} else if v, ok := comp_symbol.value.(SymbolBitFieldValue); ok {
-						for name, i in v.names {
-							if name == field.name {
-								if symbol, ok := resolve_type_expression(&ast_context, v.types[i]); ok {
-									append_symbol_to_locations(&locations, document, symbol)
-									return locations[:], true
-								}
-							}
-						}
+					if position_in_node(field, position_context.position) &&
+					   append_field_type_location(&ast_context, document, comp_symbol, field.name, &locations) {
+						return locations[:], true
 					}
 				}
 			}
@@ -177,25 +185,11 @@ get_type_definition_locations :: proc(document: ^Document, position: common.Posi
 
 		ast_context.current_package = selector.pkg
 
-		#partial switch v in selector.value {
-		case SymbolStructValue:
-			for name, i in v.names {
-				if name == field {
-					if symbol, ok := resolve_location_type_expression(&ast_context, v.types[i]); ok {
-						append_symbol_to_locations(&locations, document, symbol)
-						return locations[:], true
-					}
-				}
-			}
-		case SymbolBitFieldValue:
-			for name, i in v.names {
-				if name == field {
-					if symbol, ok := resolve_type_expression(&ast_context, v.types[i]); ok {
-						append_symbol_to_locations(&locations, document, symbol)
-						return locations[:], true
-					}
-				}
-			}
+		if append_field_type_location(&ast_context, document, selector, field, &locations) {
+			return locations[:], true
+		}
+
+		#partial switch _ in selector.value {
 		case SymbolPackageValue:
 			if position_context.field != nil {
 				if ident, ok := position_context.field.derived.(^ast.Ident); ok {

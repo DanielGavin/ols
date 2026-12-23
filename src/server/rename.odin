@@ -15,14 +15,7 @@ get_rename :: proc(document: ^Document, new_text: string, position: common.Posit
 		locations, found = semantics_references(document, position, current_file_only = false, include_declaration = true)
 	}
 	if !found {
-		ast_context := make_ast_context(
-			document.ast,
-			document.imports,
-			document.package_name,
-			document.uri.uri,
-			document.fullpath,
-			context.temp_allocator,
-		)
+		ast_context := make_document_ast_context(document)
 
 		position_context, ok := get_document_position_context(document, position, .Hover)
 		if !ok {
@@ -68,14 +61,7 @@ get_rename :: proc(document: ^Document, new_text: string, position: common.Posit
 
 
 get_prepare_rename :: proc(document: ^Document, position: common.Position) -> (common.Range, bool) {
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-		context.temp_allocator,
-	)
+	ast_context := make_document_ast_context(document)
 
 	position_context, ok := get_document_position_context(document, position, .Hover)
 	if !ok {

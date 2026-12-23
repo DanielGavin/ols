@@ -49,14 +49,7 @@ get_code_actions :: proc(
 	[]CodeAction,
 	bool,
 ) {
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-		context.temp_allocator,
-	)
+	ast_context := make_document_ast_context(document)
 
 	actions := make([dynamic]CodeAction, 0, context.allocator)
 
