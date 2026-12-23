@@ -2022,6 +2022,122 @@ is_objc_instancetype :: proc(ast_context: ^AstContext, expr: ^ast.Expr, pkg: str
 	return false
 }
 
+@(private = "file")
+unwrap_or_expression_parens :: proc(expr: ^ast.Expr) -> ^ast.Expr {
+	inner := expr
+	for inner != nil {
+		paren, ok := inner.derived.(^ast.Paren_Expr)
+		if !ok || paren.expr == nil {
+			break
+		}
+		inner = paren.expr
+	}
+	return inner
+}
+
+// Resolves the value part of an expression,
+// used with `or_else`, `or_return`, `or_break`.
+@(private = "file")
+resolve_or_value_expression :: proc(
+	ast_context: ^AstContext,
+	expr: ^ast.Expr,
+	out: ^Symbol,
+) -> bool {
+	inner := unwrap_or_expression_parens(expr)
+	if inner == nil {
+		return false
+	}
+
+	#partial switch v in inner.derived {
+	case ^ast.Call_Expr:
+		old_call := ast_context.call
+		ast_context.call = v
+		defer ast_context.call = old_call
+
+		resolved := Symbol{}
+		if !internal_resolve_type_expression(ast_context, inner, &resolved) {
+			return false
+		}
+		if _, is_proc := resolved.value.(SymbolProcedureValue); !is_proc {
+			// Directives such as `#load` and `type_of` resolve straight to a value.
+			out^ = resolved
+			return true
+		}
+		return_types := get_proc_return_types(ast_context, resolved, v, true)
+		if len(return_types) < 2 {
+			// A single return value is the value being checked itself, so the
+			// or-expression does not yield a value.
+			return false
+		}
+		value, ok := resolve_value_type_expression(ast_context, return_types[0])
+		if !ok {
+			return false
+		}
+		out^ = value
+		out.type = .Variable
+		return true
+	case ^ast.Selector_Call_Expr:
+		resolved, ok := resolve_selector_call_expr(ast_context, v)
+		if !ok {
+			return false
+		}
+		if _, is_proc := resolved.value.(SymbolProcedureValue); !is_proc {
+			return false
+		}
+		return_types := get_proc_return_types(ast_context, resolved, v.call, true)
+		if len(return_types) < 2 {
+			return false
+		}
+		value, value_ok := resolve_value_type_expression(ast_context, return_types[0])
+		if !value_ok {
+			return false
+		}
+		out^ = value
+		out.type = .Variable
+		return true
+	case ^ast.Index_Expr:
+		indexed, indexed_ok := resolve_value_type_expression(ast_context, v.expr)
+		if !indexed_ok {
+			return false
+		}
+		if _, is_map := indexed.value.(SymbolMapValue); !is_map {
+			// Non-map indexing is a single value; it can only act as an
+			// or-check when the value itself is boolean/nil-checkable, which
+			// leaves no value.
+			return false
+		}
+		value, ok := resolve_index_expr(ast_context, v, v.expr)
+		if !ok {
+			return false
+		}
+		out^ = value
+		return true
+	case ^ast.Type_Assertion:
+		value, ok := resolve_type_assertion_expr(ast_context, v)
+		if !ok {
+			return false
+		}
+		out^ = value
+		out.type = .Variable
+		return true
+	case ^ast.Unary_Expr:
+		// `&m[k]` and `&u.(T)` keep the optional-ok check and yield a pointer
+		// to the value part.
+		if v.op.kind != .And {
+			return false
+		}
+		if !resolve_or_value_expression(ast_context, v.expr, out) {
+			return false
+		}
+		out.pointers += 1
+		return true
+	}
+
+	// Single-valued expressions such as `(x == y)` or nil-checkable pointers
+	// are only checked and yield no value.
+	return false
+}
+
 resolve_value_type_expression :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> (Symbol, bool) {
 	if expr == nil {
 		return {}, false
@@ -2417,26 +2533,11 @@ internal_resolve_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Ex
 		}
 		return ok
 	case ^ast.Or_Else_Expr:
-		ok = internal_resolve_type_expression(ast_context, v.x, out)
-		if call, is_call := v.x.derived.(^ast.Call_Expr); is_call && ok {
-			return_types := get_proc_return_types(ast_context, out^, call, true)
-			if len(return_types) == 2 {
-				out^, ok = resolve_value_type_expression(ast_context, return_types[0])
-				out.type = .Variable
-			}
-		}
-		return ok
+		return resolve_or_value_expression(ast_context, v.x, out)
 	case ^ast.Or_Return_Expr:
-		ok = internal_resolve_type_expression(ast_context, v.expr, out)
-		if call, is_call := v.expr.derived.(^ast.Call_Expr); is_call {
-			return_types := get_proc_return_types(ast_context, out^, call, true)
-			if len(return_types) == 2 {
-				out^, ok = resolve_value_type_expression(ast_context, return_types[0])
-				out.type = .Variable
-				return ok
-			}
-		}
-		return ok
+		return resolve_or_value_expression(ast_context, v.expr, out)
+	case ^ast.Or_Branch_Expr:
+		return resolve_or_value_expression(ast_context, v.expr, out)
 	case ^ast.Deref_Expr:
 		out^, ok = resolve_operand_type(ast_context, v.expr)
 		if ok {
@@ -2454,16 +2555,6 @@ internal_resolve_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Ex
 		return internal_resolve_type_expression(ast_context, v.expr, out)
 	case ^ast.Helper_Type:
 		return internal_resolve_type_expression(ast_context, v.type, out)
-	case ^ast.Or_Branch_Expr:
-		ok = internal_resolve_type_expression(ast_context, v.expr, out)
-		if call, is_call := v.expr.derived.(^ast.Call_Expr); is_call && ok {
-			return_types := get_proc_return_types(ast_context, out^, call, true)
-			if len(return_types) == 2 {
-				out^, ok = resolve_value_type_expression(ast_context, return_types[0])
-				out.type = .Variable
-			}
-		}
-		return ok
 	case ^ast.Bad_Expr, ^ast.Implicit_Selector_Expr:
 		// Incomplete expressions and unresolved implicit selectors do not have a
 		// type on their own; the caller supplies the expected type.

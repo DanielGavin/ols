@@ -125,3 +125,207 @@ resolver_type_switch_completion_from_call_result :: proc(t: ^testing.T) {
 
 	test.expect_completion_labels(t, &source, "", {"string"}, {"int"})
 }
+
+@(test)
+resolver_or_branch_map_index_expression_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Foo :: struct {
+			x: int,
+		}
+
+		main :: proc() {
+			m: map[string]Foo
+			for {
+				_ = (m["a"] or_break).{*}
+				break
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"x"})
+}
+
+@(test)
+resolver_or_else_map_index_expression_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Foo :: struct {
+			x: int,
+		}
+
+		main :: proc() {
+			m: map[string]Foo
+			_ = (m["a"] or_else Foo{}).{*}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"x"})
+}
+
+@(test)
+resolver_or_branch_type_assertion_expression_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Foo :: struct {
+			x: int,
+		}
+
+		main :: proc() {
+			u: union {
+				Foo,
+				int,
+			}
+			for {
+				_ = (u.(Foo) or_break).{*}
+				break
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"x"})
+}
+
+@(test)
+resolver_or_branch_parenthesized_call_expression_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Foo :: struct {
+			x: int,
+		}
+
+		get :: proc() -> (Foo, bool) {
+			return {}, true
+		}
+
+		main :: proc() {
+			for {
+				_ = ((get()) or_break).{*}
+				break
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"x"})
+}
+
+@(test)
+resolver_or_branch_boolean_expression :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Color :: enum {
+			Red,
+			Green,
+		}
+
+		main :: proc() {
+			c: Color
+			for {
+				(c == .{*}) or_break
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"Red", "Green"})
+}
+
+@(test)
+resolver_or_branch_address_of_map_index_expression_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Foo :: struct {
+			x: int,
+		}
+
+		main :: proc() {
+			m: map[string]Foo
+			for {
+				_ = ((&m["a"]) or_break).{*}
+				break
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"x"})
+}
+
+@(test)
+resolver_or_branch_address_of_type_assertion_expression_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Foo :: struct {
+			x: int,
+		}
+
+		main :: proc() {
+			u: union {
+				Foo,
+				int,
+			}
+			for {
+				_ = ((&u.(Foo)) or_break).{*}
+				break
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"x"})
+}
+
+@(test)
+resolver_or_return_map_index_expression_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Foo :: struct {
+			x: int,
+		}
+
+		main :: proc() {
+			m: map[string]Foo
+			_ = (m["a"] or_return).{*}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"x"})
+}
+
+@(test)
+resolver_or_branch_call_result_map_index_expression_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+
+		Foo :: struct {
+			x: int,
+		}
+
+		get_map :: proc() -> map[string]Foo {
+			return nil
+		}
+
+		main :: proc() {
+			for {
+				_ = (get_map()["a"] or_break).{*}
+				break
+			}
+		}
+		`,
+	}
+
+	test.expect_completion_labels(t, &source, ".", {"x"})
+}
