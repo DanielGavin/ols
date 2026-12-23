@@ -597,16 +597,21 @@ visit_exprs :: proc(
 }
 
 @(private)
-visit_enum_exprs :: proc(p: ^Printer, enum_type: ast.Enum_Type, options := List_Options{}) -> ^Document {
-	if len(enum_type.fields) == 0 {
+visit_field_value_exprs :: proc(
+	p: ^Printer,
+	exprs: []^ast.Expr,
+	end_pos: tokenizer.Pos,
+	options := List_Options{},
+) -> ^Document {
+	if len(exprs) == 0 {
 		return empty()
 	}
 
 	document := empty()
 
-	for expr, i in enum_type.fields {
+	for expr, i in exprs {
 		if i == 0 && .Enforce_Newline in options {
-			comment, _ := visit_comments(p, enum_type.fields[i].pos)
+			comment, _ := visit_comments(p, exprs[i].pos)
 			if _, is_nil := comment.(Document_Nil); !is_nil {
 				comment = cons(comment, newline(1))
 			}
@@ -614,7 +619,7 @@ visit_enum_exprs :: proc(p: ^Printer, enum_type: ast.Enum_Type, options := List_
 		}
 
 		if (.Enforce_Newline in options) {
-			alignment := get_possible_enum_alignment(enum_type.fields)
+			alignment := get_possible_enum_alignment(exprs)
 
 			if value, ok := expr.derived.(^ast.Field_Value); ok && alignment > 0 {
 				document = cons(
@@ -637,20 +642,25 @@ visit_enum_exprs :: proc(p: ^Printer, enum_type: ast.Enum_Type, options := List_
 			document = group(cons_with_opl(document, visit_expr(p, expr, .Generic, options)))
 		}
 
-		if (i != len(enum_type.fields) - 1 || .Trailing in options) && .Add_Comma in options {
+		if (i != len(exprs) - 1 || .Trailing in options) && .Add_Comma in options {
 			document = cons(document, text(","))
 		}
 
-		if (i != len(enum_type.fields) - 1 && .Enforce_Newline in options) {
-			comment, _ := visit_comments(p, enum_type.fields[i + 1].pos)
+		if (i != len(exprs) - 1 && .Enforce_Newline in options) {
+			comment, _ := visit_comments(p, exprs[i + 1].pos)
 			document = cons(document, comment, newline(1))
 		} else if .Enforce_Newline in options {
-			comment, _ := visit_comments(p, enum_type.end)
+			comment, _ := visit_comments(p, end_pos)
 			document = cons(document, comment)
 		}
 	}
 
 	return document
+}
+
+@(private)
+visit_enum_exprs :: proc(p: ^Printer, enum_type: ast.Enum_Type, options := List_Options{}) -> ^Document {
+	return visit_field_value_exprs(p, enum_type.fields, enum_type.end, options)
 }
 
 @(private)
@@ -732,59 +742,7 @@ visit_bit_field_fields :: proc(
 
 @(private)
 visit_union_exprs :: proc(p: ^Printer, union_type: ast.Union_Type, options := List_Options{}) -> ^Document {
-	if len(union_type.variants) == 0 {
-		return empty()
-	}
-
-	document := empty()
-
-	for expr, i in union_type.variants {
-		if i == 0 && .Enforce_Newline in options {
-			comment, _ := visit_comments(p, union_type.variants[i].pos)
-			if _, is_nil := comment.(Document_Nil); !is_nil {
-				comment = cons(comment, newline(1))
-			}
-			document = cons(comment, document)
-		}
-
-		if (.Enforce_Newline in options) {
-			alignment := get_possible_enum_alignment(union_type.variants)
-
-			if value, ok := expr.derived.(^ast.Field_Value); ok && alignment > 0 {
-				document = cons(
-					document,
-					cons_with_nopl(
-						visit_expr(p, value.field),
-						cons_with_nopl(
-							cons(
-								repeat_space(alignment - get_node_length(value.field)),
-								text_position(p, "=", value.sep),
-							),
-							visit_expr(p, value.value),
-						),
-					),
-				)
-			} else {
-				document = group(cons(document, visit_expr(p, expr, .Generic, options)))
-			}
-		} else {
-			document = group(cons_with_opl(document, visit_expr(p, expr, .Generic, options)))
-		}
-
-		if (i != len(union_type.variants) - 1 || .Trailing in options) && .Add_Comma in options {
-			document = cons(document, text(","))
-		}
-
-		if (i != len(union_type.variants) - 1 && .Enforce_Newline in options) {
-			comment, _ := visit_comments(p, union_type.variants[i + 1].pos)
-			document = cons(document, comment, newline(1))
-		} else if .Enforce_Newline in options {
-			comment, _ := visit_comments(p, union_type.end)
-			document = cons(document, comment)
-		}
-	}
-
-	return document
+	return visit_field_value_exprs(p, union_type.variants, union_type.end, options)
 }
 
 @(private)

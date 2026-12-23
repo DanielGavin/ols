@@ -294,6 +294,26 @@ Tuple :: struct {
 
 list_fits: [dynamic]Tuple
 
+@(private = "file")
+push_tuple :: proc(
+	list: ^[dynamic]Tuple,
+	document: ^Document,
+	indentation: int,
+	alignment: int,
+	mode: Document_Group_Mode,
+) {
+	append(
+		list,
+		Tuple {
+			indentation = indentation,
+			mode = mode,
+			document = document,
+			alignment = alignment,
+		},
+	)
+}
+
+
 fits :: proc(width: int, list: ^[dynamic]Tuple) -> bool {
 	assert(list != nil)
 
@@ -324,45 +344,17 @@ fits :: proc(width: int, list: ^[dynamic]Tuple) -> bool {
 			}
 		case Document_Cons:
 			for i := len(v.elements) - 1; i >= 0; i -= 1 {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation,
-						mode = data.mode,
-						document = v.elements[i],
-						alignment = data.alignment,
-					},
-				)
+				push_tuple(list, v.elements[i], data.indentation, data.alignment, data.mode)
 			}
 		case Document_Align:
-			append(
-				list,
-				Tuple{indentation = 0, mode = data.mode, document = v.document, alignment = start_width - width},
-			)
+			push_tuple(list, v.document, 0, start_width - width, data.mode)
 
 		case Document_Nest:
-			if v.alignment != 0 {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation,
-						mode = data.mode,
-						document = v.document,
-						alignment = data.alignment + v.alignment,
-					},
-				)
-
-			} else {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation + (v.negate ? -1 : 1),
-						mode = data.mode,
-						document = v.document,
-						alignment = data.alignment + v.alignment,
-					},
-				)
+			indentation := data.indentation
+			if v.alignment == 0 {
+				indentation += v.negate ? -1 : 1
 			}
+			push_tuple(list, v.document, indentation, data.alignment + v.alignment, data.mode)
 		case Document_Text:
 			width -= len(v.value)
 		case Document_Break:
@@ -373,36 +365,12 @@ fits :: proc(width: int, list: ^[dynamic]Tuple) -> bool {
 			}
 		case Document_If_Break_Or:
 			if data.mode == .Break {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation,
-						mode = data.mode,
-						document = v.break_document,
-						alignment = data.alignment,
-					},
-				)
+				push_tuple(list, v.break_document, data.indentation, data.alignment, data.mode)
 			} else if v.fit_document != nil {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation,
-						mode = data.mode,
-						document = v.fit_document,
-						alignment = data.alignment,
-					},
-				)
+				push_tuple(list, v.fit_document, data.indentation, data.alignment, data.mode)
 			}
 		case Document_Group:
-			append(
-				list,
-				Tuple {
-					indentation = data.indentation,
-					mode = (v.mode == .Break ? .Break : data.mode),
-					document = v.document,
-					alignment = data.alignment,
-				},
-			)
+			push_tuple(list, v.document, data.indentation, data.alignment, (v.mode == .Break ? .Break : data.mode))
 		}
 	}
 
@@ -508,45 +476,17 @@ format :: proc(width: int, list: ^[dynamic]Tuple, builder: ^strings.Builder, p: 
 			}
 		case Document_Cons:
 			for i := len(v.elements) - 1; i >= 0; i -= 1 {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation,
-						mode = data.mode,
-						document = v.elements[i],
-						alignment = data.alignment,
-					},
-				)
+				push_tuple(list, v.elements[i], data.indentation, data.alignment, data.mode)
 			}
 		case Document_Nest:
-			if v.alignment != 0 {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation,
-						mode = data.mode,
-						document = v.document,
-						alignment = data.alignment + v.alignment,
-					},
-				)
-
-			} else {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation + (v.negate ? -1 : 1),
-						mode = data.mode,
-						document = v.document,
-						alignment = data.alignment + v.alignment,
-					},
-				)
+			indentation := data.indentation
+			if v.alignment == 0 {
+				indentation += v.negate ? -1 : 1
 			}
+			push_tuple(list, v.document, indentation, data.alignment + v.alignment, data.mode)
 		case Document_Align:
 			align := consumed - data.indentation * p.indentation_width
-			append(
-				list,
-				Tuple{indentation = data.indentation, mode = data.mode, document = v.document, alignment = align},
-			)
+			push_tuple(list, v.document, data.indentation, align, data.mode)
 		case Document_Text:
 			strings.write_string(builder, v.value)
 			consumed += len(v.value)
@@ -567,37 +507,13 @@ format :: proc(width: int, list: ^[dynamic]Tuple, builder: ^strings.Builder, p: 
 		case Document_If_Break_Or:
 			mode := v.group_id != "" ? p.group_modes[v.group_id] : data.mode
 			if mode == .Break {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation,
-						mode = data.mode,
-						document = v.break_document,
-						alignment = data.alignment,
-					},
-				)
+				push_tuple(list, v.break_document, data.indentation, data.alignment, data.mode)
 			} else if v.fit_document != nil {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation,
-						mode = data.mode,
-						document = v.fit_document,
-						alignment = data.alignment,
-					},
-				)
+				push_tuple(list, v.fit_document, data.indentation, data.alignment, data.mode)
 			}
 		case Document_Group:
 			if data.mode == .Flat && !recalculate {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation,
-						mode = v.mode,
-						document = v.document,
-						alignment = data.alignment,
-					},
-				)
+				push_tuple(list, v.document, data.indentation, data.alignment, v.mode)
 				break
 			}
 
@@ -607,65 +523,22 @@ format :: proc(width: int, list: ^[dynamic]Tuple, builder: ^strings.Builder, p: 
 				append(&list_fits, element)
 			}
 
-			append(
-				&list_fits,
-				Tuple{indentation = data.indentation, mode = .Flat, document = v.document, alignment = data.alignment},
-			)
+			push_tuple(&list_fits, v.document, data.indentation, data.alignment, .Flat)
 
 			recalculate = false
 
 			if data.mode == .Fit {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation,
-						mode = .Fit,
-						document = v.document,
-						alignment = data.alignment,
-					},
-				)
+				push_tuple(list, v.document, data.indentation, data.alignment, .Fit)
 			} else if fits(width - consumed, &list_fits) && v.mode != .Break && v.mode != .Fit {
-				append(
-					list,
-					Tuple {
-						indentation = data.indentation,
-						mode = .Flat,
-						document = v.document,
-						alignment = data.alignment,
-					},
-				)
+				push_tuple(list, v.document, data.indentation, data.alignment, .Flat)
 			} else {
+				mode := Document_Group_Mode.Break
 				if data.mode == .Fill || v.mode == .Fill {
-					append(
-						list,
-						Tuple {
-							indentation = data.indentation,
-							mode = .Fill,
-							document = v.document,
-							alignment = data.alignment,
-						},
-					)
+					mode = .Fill
 				} else if v.mode == .Fit {
-					append(
-						list,
-						Tuple {
-							indentation = data.indentation,
-							mode = .Fit,
-							document = v.document,
-							alignment = data.alignment,
-						},
-					)
-				} else {
-					append(
-						list,
-						Tuple {
-							indentation = data.indentation,
-							mode = .Break,
-							document = v.document,
-							alignment = data.alignment,
-						},
-					)
+					mode = .Fit
 				}
+				push_tuple(list, v.document, data.indentation, data.alignment, mode)
 			}
 
 			p.group_modes[v.options.id] = list[len(list) - 1].mode
