@@ -12,6 +12,71 @@ import "src:spall"
 
 dir_blacklist :: []string{"node_modules", ".git"}
 
+normalize_workspace_symbol_path :: proc(path: string) -> string {
+	native, _ := filepath.replace_separators(path, filepath.SEPARATOR, context.temp_allocator)
+	return strings.to_lower(strings.trim_right(native, "/\\"), context.temp_allocator)
+}
+
+workspace_symbol_exclusion_base :: proc(
+	exclude_path: string,
+) -> (base: string, mode: bit_set[enum {Self, Descenants}]) {
+
+	pattern := normalize_workspace_symbol_path(exclude_path)
+
+	if strings.has_suffix(pattern, filepath.SEPARATOR_STRING+"**") {
+		return pattern[:len(pattern)-3], {.Self, .Descenants}
+	}
+
+	if strings.has_suffix(pattern, filepath.SEPARATOR_STRING+"*") {
+		return pattern[:len(pattern)-2], {.Descenants}
+	}
+
+	return pattern, {.Self}
+}
+
+workspace_symbol_path_is_descendant :: proc(path, base: string) -> bool {
+	return strings.has_prefix(path, base) &&
+	       len(path) > len(base) &&
+	       path[len(base)] == filepath.SEPARATOR
+}
+
+// Check if this exact package path should be excluded
+workspace_symbol_path_is_excluded :: proc(pkg: string, exclude_paths: []string) -> bool {
+	pkg := pkg
+	pkg = normalize_workspace_symbol_path(pkg)
+
+	for exclude_path in exclude_paths {
+		base, mode := workspace_symbol_exclusion_base(exclude_path)
+		if base == "" do continue
+
+		if .Self in mode && pkg == base {
+			return true
+		}
+		if .Descenants in mode && workspace_symbol_path_is_descendant(pkg, base) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Check if walking below this directory can be skipped
+workspace_symbol_subtree_is_excluded :: proc(pkg: string, exclude_paths: []string) -> bool {
+	pkg := pkg
+	pkg = normalize_workspace_symbol_path(pkg)
+
+	for exclude_path in exclude_paths {
+		base, mode := workspace_symbol_exclusion_base(exclude_path)
+		if base == "" do continue
+
+		if .Descenants in mode && (pkg == base || workspace_symbol_path_is_descendant(pkg, base)) {
+			return true
+		}
+	}
+
+	return false
+}
+
 WorkspaceCache :: struct {
 	time: time.Time,
 	pkgs: [dynamic]string,
@@ -38,6 +103,12 @@ get_workspace_symbols :: proc(query: string) -> (workspace_symbols: []WorkspaceS
 			for info in os.walker_walk(&w) {
 				if info.type == .Directory {
 					dir, _ := filepath.replace_separators(info.fullpath, '/', context.temp_allocator)
+					if workspace_symbol_subtree_is_excluded(dir, common.config.profile.exclude_path[:]) {
+						os.walker_skip_dir(&w)
+					}
+					if workspace_symbol_path_is_excluded(dir, common.config.profile.exclude_path[:]) {
+						continue
+					}
 					dir_name := filepath.base(dir)
 					if slice.contains(dir_blacklist, dir_name) {
 						os.walker_skip_dir(&w)
@@ -54,22 +125,8 @@ get_workspace_symbols :: proc(query: string) -> (workspace_symbols: []WorkspaceS
 					continue
 				}
 
-				for exclude_path in common.config.profile.exclude_path {
-					exclude_forward, _ := filepath.replace_separators(exclude_path, '/', context.temp_allocator)
-
-					if exclude_forward[len(exclude_forward) - 2:] == "**" {
-						lower_pkg := strings.to_lower(pkg)
-						lower_exclude := strings.to_lower(exclude_forward[:len(exclude_forward) - 3])
-						if strings.contains(lower_pkg, lower_exclude) {
-							continue _pkg
-						}
-					} else {
-						lower_pkg := strings.to_lower(pkg)
-						lower_exclude := strings.to_lower(exclude_forward)
-						if lower_pkg == lower_exclude {
-							continue _pkg
-						}
-					}
+				if workspace_symbol_path_is_excluded(pkg, common.config.profile.exclude_path[:]) {
+					continue _pkg
 				}
 
 				try_build_package(pkg)

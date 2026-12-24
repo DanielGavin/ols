@@ -160,6 +160,11 @@ Options:
 
 - `profiles`: List of different profiles that describe the environment ols is running under. This allows you to define different operating systems, architectures and defines for `ols` to use during development, easily switching between them using the `profile` configuration.
 
+	- `profiles[].exclude_path`: Excludes workspace-symbol from search if package matches the list. Paths are relative to the workspace root.\
+	  `foo/bar` excludes only that directory;\
+	  `foo/bar/**` excludes base directory and it's descendants;\
+	  `foo/bar/*` excludes only descendants, including nested ones, but not the base directory. 
+
 ### Odinfmt configurations
 
 Odinfmt reads configuration through `odinfmt.json`.
