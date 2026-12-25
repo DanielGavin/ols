@@ -19,6 +19,9 @@ import "core:sync"
 import "src:common"
 import "src:spall"
 
+OLS_CONFIG_JSON_NAME  :: "ols.json"
+OLS_CONFIG_JSONC_NAME :: "ols.jsonc"
+
 Header :: struct {
 	content_length: int,
 	content_type:   string,
@@ -790,6 +793,18 @@ request_initialize :: proc(
 		return
 	}
 
+	read_ols_config_from_directory :: proc(dir: string, config: ^common.Config, uri: common.Uri) {
+		json_path := path.join(elems = {dir, OLS_CONFIG_JSON_NAME}, allocator = context.temp_allocator)
+		if os.exists(json_path) {
+			read_ols_config(json_path, config, uri)
+		}
+
+		jsonc_path := path.join(elems = {dir, OLS_CONFIG_JSONC_NAME}, allocator = context.temp_allocator)
+		if os.exists(jsonc_path) {
+			read_ols_config(jsonc_path, config, uri)
+		}
+	}
+
 	project_uri := ""
 
 	if len(config.workspace_folders) > 0 {
@@ -798,21 +813,18 @@ request_initialize :: proc(
 		project_uri = initialize_params.rootUri
 	}
 
-	// Get the global ols config path.
-	global_ols_config_path := path.join(
-		elems = {filepath.dir(os.args[0]), "ols.json"},
-		allocator = context.temp_allocator,
-	)
-
 	uri, uri_ok := common.parse_uri(project_uri, context.temp_allocator)
 
-	global_config_loaded := read_ols_config(global_ols_config_path, config, uri)
+	// Apply global ols config
+	read_ols_config_from_directory(filepath.dir(os.args[0]), config, uri)
+
 	read_ols_initialize_options(config, initialize_params.initializationOptions, uri)
+
 	if uri_ok {
-		// Apply ols.json config.
-		ols_config_path := path.join(elems = {uri.path, "ols.json"}, allocator = context.temp_allocator)
-		read_ols_config(ols_config_path, config, uri)
+		// Apply workspace ols config
+		read_ols_config_from_directory(uri.path, config, uri)
 	}
+
 	resolve_default_collections(config, uri)
 
 	for format in initialize_params.capabilities.textDocument.hover.contentFormat {

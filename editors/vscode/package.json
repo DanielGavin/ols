@@ -35,12 +35,12 @@
 			},
 			{
 				"command": "ols.editProjectConfig",
-				"title": "Edit per-project config file (ols.json), creating it if necessary",
+				"title": "Edit per-project config file (ols.json or ols.jsonc), creating it if necessary",
 				"category": "Odin Language Server"
 			},
 			{
 				"command": "ols.editUserConfig",
-				"title": "Edit per-user config file (ols.json), creating it if necessary",
+				"title": "Edit per-user config file (ols.json or ols.jsonc), creating it if necessary",
 				"category": "Odin Language Server"
 			}
 		],
