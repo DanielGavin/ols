@@ -198,7 +198,7 @@ search_for_odin_files :: proc(
 			full_path := fmt.tprintf("%s\\%s", base_path, file_name)
 			if (find_data.dwFileAttributes & win32.FILE_ATTRIBUTE_DIRECTORY) != 0 {
 
-				if !path_subtree_is_excluded(dir, exclude_paths) {
+				if !path_subtree_is_excluded(full_path, exclude_paths) {
 					search_for_odin_files(full_path, exclude_file, odin_files_out, exclude_paths)
 				}
 			} else {
