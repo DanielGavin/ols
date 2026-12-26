@@ -241,6 +241,7 @@ resolve_references :: proc(
 	document: ^Document,
 	ast_context: ^AstContext,
 	position_context: ^DocumentPositionContext,
+	config: ^common.Config,
 	current_file_only := false,
 	include_declaration := true,
 ) -> (
@@ -288,11 +289,9 @@ resolve_references :: proc(
 		return locations[:], true
 	}
 
-	when !ODIN_TEST {
-	for workspace in common.config.workspace_folders {
+	for workspace in config.workspace_folders {
 		uri, _ := common.parse_uri(workspace.uri, context.temp_allocator)
-		common.search_for_odin_files(uri.path, document.fullpath, dir_blacklist, &fullpaths)
-	}
+		common.search_for_odin_files(uri.path, document.fullpath, &fullpaths, config.profile.exclude_path[:])
 	}
 
 	reset_ast_context(ast_context)
@@ -370,7 +369,7 @@ resolve_references :: proc(
 
 		document_setup(&document)
 
-		parse_imports(&document, &common.config)
+		parse_imports(&document, config)
 
 		in_pkg := false
 
@@ -411,17 +410,22 @@ resolve_references :: proc(
 	return locations[:], true
 }
 
+reference_path_is_excluded :: proc(path: string, config: ^common.Config) -> bool {
+	return common.path_is_excluded(filepath.dir(path), config.profile.exclude_path[:])
+}
+
 get_references :: proc(
 	document: ^Document,
 	position: common.Position,
+	config: ^common.Config,
 	current_file_only := false,
 	include_declaration := true,
 ) -> (
 	[]common.Location,
 	bool,
 ) {
-	if common.config.enable_compiler_semantics {
-		if locations, ok := semantics_references(document, position, current_file_only, include_declaration); ok {
+	if config.enable_compiler_semantics {
+		if locations, ok := semantics_references(document, position, config, current_file_only, include_declaration); ok {
 			return locations, true
 		}
 	}
@@ -451,19 +455,10 @@ get_references :: proc(
 		document,
 		&ast_context,
 		&position_context,
+		config,
 		current_file_only,
 		include_declaration = include_declaration,
 	)
 
-	temp_locations := make([dynamic]common.Location, 0, context.temp_allocator)
-
-	for location in locations {
-		temp_location := common.Location {
-			range = location.range,
-			uri   = strings.clone(location.uri, context.temp_allocator),
-		}
-		append(&temp_locations, temp_location)
-	}
-
-	return temp_locations[:], ok2
+	return locations, ok2
 }

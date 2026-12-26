@@ -824,7 +824,8 @@ expect_reference_locations :: proc(
 	setup(src)
 	defer teardown(src)
 
-	locations, got_references := server.get_references(src.document, cursor, include_declaration = include_declaration)
+	locations, got_references := server.get_references(src.document, cursor, &test_config,
+	                                                   include_declaration = include_declaration)
 	if !got_references && len(expect_locations) > 0 {
 		log.error("No references found.")
 		return
@@ -834,7 +835,7 @@ expect_reference_locations :: proc(
 	                                                                        equals = proc (a, b: common.Location) -> bool {return a.range == b.range})
 	if all_good do return
 
-	sb := strings.builder_make()
+	sb := strings.builder_make(context.temp_allocator)
 
 	if len(extra_expected) > 0 {
 		strings.write_rune(&sb, '\n')
