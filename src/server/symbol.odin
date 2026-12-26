@@ -234,6 +234,7 @@ SymbolFlag :: enum {
 	Simd,
 	Parameter, //If the symbol is a procedure argument
 	PolyType,
+	CompletionHidden,
 }
 
 SymbolFlags :: bit_set[SymbolFlag]
