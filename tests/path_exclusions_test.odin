@@ -78,6 +78,9 @@ test_path_exclusions_search_for_odin_files :: proc(t: ^testing.T) {
 	assert(err == nil)
 	defer os.remove_all(root)
 
+	root, err = os.get_absolute_path(root, context.temp_allocator)
+	assert(err == nil)
+
 	excluded_dir, dir_err := filepath.join({root, "excluded"}, context.temp_allocator)
 	assert(dir_err == nil)
 	assert(os.make_directory(excluded_dir) == nil)
