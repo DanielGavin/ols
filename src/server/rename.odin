@@ -3,34 +3,41 @@ package server
 import "base:runtime"
 
 import "core:log"
-import "core:mem"
 import "core:odin/ast"
 import "core:strings"
 
 import "src:common"
 
 get_rename :: proc(document: ^Document, new_text: string, position: common.Position) -> (WorkspaceEdit, bool) {
-	ast_context := make_ast_context(
-		document.ast,
-		document.imports,
-		document.package_name,
-		document.uri.uri,
-		document.fullpath,
-		context.temp_allocator,
-	)
-
-	position_context, ok := get_document_position_context(document, position, .Hover)
-	if !ok {
-		log.warn("Failed to get position context")
-		return {}, false
+	locations: []common.Location
+	found := false
+	if common.config.enable_compiler_semantics {
+		locations, found = semantics_references(document, position, current_file_only = false, include_declaration = true)
 	}
-	ast_context.position_hint = position_context.hint
-	ast_context.current_package = ast_context.document_package
+	if !found {
+		ast_context := make_ast_context(
+			document.ast,
+			document.imports,
+			document.package_name,
+			document.uri.uri,
+			document.fullpath,
+			context.temp_allocator,
+		)
 
-	get_globals(document.ast, &ast_context)
-	get_locals(&ast_context, &position_context)
+		position_context, ok := get_document_position_context(document, position, .Hover)
+		if !ok {
+			log.warn("Failed to get position context")
+			return {}, false
+		}
 
-	locations, ok2 := resolve_references(document, &ast_context, &position_context)
+		ast_context.position_hint = position_context.hint
+		ast_context.current_package = ast_context.document_package
+
+		get_globals(document.ast, &ast_context)
+		get_locals(&ast_context, &position_context)
+
+		locations, _ = resolve_references(document, &ast_context, &position_context)
+	}
 
 	changes := make(map[string][dynamic]TextEdit, 0, context.temp_allocator)
 
@@ -118,7 +125,12 @@ prepare_rename :: proc(
 	ok = false
 	pkg := ""
 
-	if position_context.struct_type != nil {
+	if position_context.label != nil && position_in_node(position_context.label, position_context.position) {
+		symbol = Symbol {
+			range = common.get_token_range(position_context.label, ast_context.file.src),
+		}
+		return symbol, true
+	} else if position_context.struct_type != nil {
 		found := false
 		done_struct: for field in position_context.struct_type.fields.list {
 			for name in field.names {

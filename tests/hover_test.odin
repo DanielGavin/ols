@@ -2848,6 +2848,26 @@ ast_hover_proc_directives :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_hover_proc_type_assert_directive :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		f{*}oo :: proc() #type_assert {}
+	`,
+	}
+	test.expect_hover(t, &source, "test.foo :: proc() #type_assert")
+}
+
+@(test)
+ast_hover_proc_no_type_assert_directive :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		f{*}oo :: proc() #no_type_assert {}
+	`,
+	}
+	test.expect_hover(t, &source, "test.foo :: proc() #no_type_assert")
+}
+
+@(test)
 ast_hover_proc_attributes :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
@@ -3113,6 +3133,19 @@ ast_hover_builtin_clamp_from_proc :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_hover_builtin_clamp_from_conversion :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			x := 1.5
+			y1{*} := clamp(int(x), 0, 10)
+		}
+	`,
+	}
+	test.expect_hover(t, &source, "test.y1: int")
+}
+
+@(test)
 ast_hover_builtin_compress_untyped_ints_to_array :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
@@ -3216,6 +3249,22 @@ ast_hover_builtin_compress_values_typed_ints_to_struct :: proc(t: ^testing.T) {
 	`,
 	}
 	test.expect_hover(t, &source, "test.m: struct {\n\tv0: i8,\n\tv1: i16,\n\tv2: i32,\n\tv3: int,\n}")
+}
+
+@(test)
+ast_hover_builtin_compress_values_proc_with_shared_return_values :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		proc_1 :: proc() -> (a, b: int, d: string) {
+			return 1, 2, "foo"
+		}
+
+		main :: proc() {
+			m{*} := compress_values(proc_1())
+		}
+	`,
+	}
+	test.expect_hover(t, &source, "test.m: struct {\n\tv0: int,\n\tv1: int,\n\tv2: string,\n}")
 }
 
 @(test)
@@ -4582,16 +4631,6 @@ ast_hover_keyword_transmute :: proc(t: ^testing.T) {
 }
 
 @(test)
-ast_hover_ternary :: proc(t: ^testing.T) {
-	source := test.Source {
-		main = `package test
-		fo{*}o :: true ? 1 : 2
-		`,
-	}
-	test.expect_hover(t, &source, "test.foo :: 1")
-}
-
-@(test)
 ast_hover_defer_statement :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
@@ -4797,6 +4836,25 @@ ast_hover_parapoly_struct_with_where_clause :: proc(t: ^testing.T) {
 		&source,
 		"test.Foo :: struct($T: typeid, $N: int) #packed where type_is_integer(T), N > 2 {\n\tx: [N]T,\n\ty: [N - 2]T,\n}",
 	)
+}
+
+@(test)
+ast_hover_poly_struct_field_with_proc_type_parameter :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Box :: struct($T: typeid) {
+			value: T,
+			count: int,
+		}
+
+		Foo :: proc(x: $N) {
+			b: Box(N)
+			_ = b.val{*}ue
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "Box.$value: $N")
 }
 
 @(test)
@@ -5179,6 +5237,80 @@ ast_hover_const_comp_lit_with_type :: proc(t: ^testing.T) {
 		`,
 	}
 	test.expect_hover(t, &source, "test.FOO : Foo : {\n\ta = 1,\n\tb = \"b\",\n}")
+}
+
+@(test)
+ast_hover_comp_lit_arg_in_proc_call :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Config :: struct {
+			size: int,
+		}
+
+		make_thing :: proc(config: Config) -> int {
+			return 0
+		}
+
+		main :: proc() {
+			make_thing({si{*}ze = 1})
+		}
+		`,
+	}
+	test.expect_hover(t, &source, "Config.size: int")
+}
+
+@(test)
+ast_hover_comp_lit_arg_in_proc_call_nested_in_comp_lit :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Inner :: struct {
+			top:   u16,
+			color: [4]f32,
+		}
+
+		Config :: struct {
+			borders: Inner,
+		}
+
+		make_thing :: proc(config: Config) -> int {
+			return 0
+		}
+
+		main :: proc() {
+			_ = []int{
+				make_thing({bor{*}ders = {}}),
+			}
+		}
+		`,
+	}
+	test.expect_hover(t, &source, "Config.borders: test.Inner")
+}
+
+@(test)
+ast_hover_nested_comp_lit_field_in_proc_call_nested_in_comp_lit :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Inner :: struct {
+			top:   u16,
+			color: [4]f32,
+		}
+
+		Config :: struct {
+			borders: Inner,
+		}
+
+		make_thing :: proc(config: Config) -> int {
+			return 0
+		}
+
+		main :: proc() {
+			_ = []int{
+				make_thing({borders = {to{*}p = 1}}),
+			}
+		}
+		`,
+	}
+	test.expect_hover(t, &source, "Inner.top: u16")
 }
 
 @(test)
@@ -7378,4 +7510,475 @@ ast_hover_or_else_with_parens :: proc(t: ^testing.T) {
 		packages = {},
 	}
 	test.expect_hover(t, &source, "test.bar: int")
+}
+
+@(test)
+ast_hover_type_specialization :: proc(t: ^testing.T) {
+	source := test.Source {
+		main     = `package test
+		Foo :: struct($T: typeid) {}
+		foo :: proc(f: $T/F{*}oo($V)) {}
+		`,
+		packages = {},
+	}
+	test.expect_hover(t, &source, "test.Foo :: struct($V: typeid){}")
+}
+
+@(test)
+ast_hover_pointer_from_untyped_variable :: proc(t: ^testing.T) {
+	source := test.Source {
+		main     = `package test
+		main :: proc() {
+			a := 10
+			b{*} := &a
+		}
+		`,
+		packages = {},
+	}
+	test.expect_hover(t, &source, "test.b: ^int")
+}
+
+@(test)
+ast_hover_for_index_from_variable :: proc(t: ^testing.T) {
+	source := test.Source {
+		main     = `package test
+		FOO :: len([2]int)
+		bar: [FOO]struct{}
+
+		main :: proc() {
+			for b, i{*} in bar {}
+		}
+		`,
+		packages = {},
+	}
+	test.expect_hover(t, &source, "test.i: int")
+}
+
+@(test)
+ast_hover_map_overload_where_expr :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		MAP_ENABLED :: !ODIN_BEDROCK
+		make_dynamic_array :: proc($T: typeid/[dynamic]$E) -> T { return {} }
+		when MAP_ENABLED {
+			make_map :: proc($T: typeid/map[$K]$E) -> T { return {} }
+		}
+		make :: proc{
+			make_dynamic_array,
+			make_map where MAP_ENABLED,
+		}
+
+		main :: proc() {
+			m{*} := make(map[string]int)
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.m: map[string]int")
+}
+
+@(test)
+ast_hover_chained_generic_alias_usages :: proc(t: ^testing.T) {
+	source_bar := test.Source {
+		main     = `package test
+		Foo :: struct($T: typeid) {
+			foo: T,
+		}
+		Bar :: Foo(f32)
+		Baz :: Bar
+		Qux :: Baz
+
+		main :: proc() {
+			b: B{*}ar
+		}
+		`,
+		packages = {},
+	}
+	test.expect_hover(t, &source_bar, "test.Bar :: struct(f32) {\n\tfoo: f32,\n}")
+
+	source_baz := test.Source {
+		main     = `package test
+		Foo :: struct($T: typeid) {
+			foo: T,
+		}
+		Bar :: Foo(f32)
+		Baz :: Bar
+		Qux :: Baz
+
+		main :: proc() {
+			c: B{*}az
+		}
+		`,
+		packages = {},
+	}
+	test.expect_hover(t, &source_baz, "test.Baz :: struct(f32) {\n\tfoo: f32,\n}")
+
+	source_qux := test.Source {
+		main     = `package test
+		Foo :: struct($T: typeid) {
+			foo: T,
+		}
+		Bar :: Foo(f32)
+		Baz :: Bar
+		Qux :: Baz
+
+		main :: proc() {
+			d: Q{*}ux
+		}
+		`,
+		packages = {},
+	}
+	test.expect_hover(t, &source_qux, "test.Qux :: struct(f32) {\n\tfoo: f32,\n}")
+}
+
+@(test)
+ast_hover_range_iter_inherits_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			foo: u32 = 1
+			for i{*} in 0..<foo {}
+		}
+		`,
+	}
+	test.expect_hover(t, &source, "test.i: u32")
+}
+
+@(test)
+ast_hover_static_locals :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			@static foo := 1
+			bar :: proc() {
+				b := f{*}oo + 1
+			}
+		}
+		`,
+	}
+	test.expect_hover(t, &source, "test.foo: int")
+}
+
+@(test)
+ast_hover_ternary_untyped_value :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		f{*}oo := true ? 0 : f32(1)
+		`,
+	}
+	test.expect_hover(t, &source, "test.foo: f32")
+}
+
+@(test)
+ast_hover_bitset_inline_enum_base_type :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		f{*}oo := bit_set[enum u8{Foo, Bar}; u8]
+		`,
+	}
+	test.expect_hover(t, &source, "test.foo: bit_set[enum u8{Foo, Bar}; u8]")
+}
+
+@(test)
+ast_hover_label :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			fo{*}o: for {
+
+			}
+		}
+		`,
+	}
+	test.expect_hover(t, &source, "test.foo: label")
+}
+
+@(test)
+hover_on_generic_proc_group :: proc(t: ^testing.T) {
+	packages := make([dynamic]test.Package, context.temp_allocator)
+	append(&packages, test.Package {
+		pkg = "pack",
+		source = `package pack
+
+		Bar :: struct($T: typeid) {}
+
+		baz_proc :: proc(table: ^$T, entry: Bar(T)) -> (data: ^T, ok: bool) {
+			return
+		}
+
+		baz :: proc {
+			baz_proc,
+		}
+		`,
+	})
+	files := make([dynamic]test.File, context.temp_allocator)
+	append(&files, test.File {
+		name = "main.odin",
+		source = `package test
+
+		import cnt "pack"
+		@(private = "file")
+		baz :: cnt.baz
+
+		test_ols_issue :: proc() -> (fooBar: Foo_Bar) {
+			foo: Foo
+			{*}baz(&foo, fooBar)
+		}
+		`,
+	})
+	append(&files, test.File {
+		name = "foo.odin",
+		source = `package test
+
+		import cnt "pack"
+
+		Foo :: struct {}
+		Foo_Bar :: cnt.Bar(Foo)
+		`,
+	})
+
+	source := test.Source {
+		files = files[:],
+		packages = packages[:],
+	}
+	test.expect_hover_contains(t, &source, "baz")
+}
+
+@(test)
+ast_hover_inferred_field_type_with_same_name_as_import :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		import "cgltf"
+		import "image"
+
+		main :: proc(texture: cgltf.texture) {
+			img := texture.image_
+			u{*}ri := img.uri
+			_ = image.Image{}
+		}
+		`,
+		packages = {
+			{
+				pkg = "cgltf",
+				source = `package cgltf
+				image :: struct { uri: cstring }
+				texture :: struct { image_: ^image }
+				`,
+			},
+			{pkg = "image", source = "package image\nImage :: struct {}"},
+		},
+	}
+
+	test.expect_hover(t, &source, "test.uri: cstring")
+}
+
+@(test)
+ast_hover_indexed_overload_uses_imports_from_its_source_file :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		import "helper"
+		import target "other"
+
+		main :: proc() {
+			res{*}ult := helper.pick(helper.Value, helper.Number)
+			_ = target.pick(0, 0)
+		}
+		`,
+		packages = {
+			{
+				pkg = "original",
+				source = `package original
+				Small :: distinct i16
+				Numbers :: [2]u16{1, 2}
+				pick :: proc(value: Small, number: u16) -> i16 { return i16(value) }
+				`,
+			},
+			{
+				pkg = "other",
+				source = `package other
+				Small :: distinct i64
+				Numbers :: [2]u64{1, 2}
+				pick :: proc(value: Small, number: u64) -> i64 { return i64(value) }
+				`,
+			},
+			{
+				pkg = "helper",
+				source = `package helper
+				import target "../original"
+
+				Value := cast(target.Small)0
+				Number := target.Numbers[0]
+				pick :: proc { target.pick }
+				`,
+			},
+		},
+	}
+
+	test.expect_hover(t, &source, "test.result: i16")
+}
+
+@(test)
+ast_hover_dereference_function_call :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		foo :: proc() -> ^int {
+			return nil
+		}
+
+		main :: proc() {
+			ba{*}r := foo()^
+		}
+		`,
+	}
+	test.expect_hover(t, &source, "test.bar: int")
+}
+
+@(test)
+ast_hover_range_over_string_codepoint :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s := "ABC"
+			for codep{*}oint, index in s {
+			}
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.codepoint: rune")
+}
+
+@(test)
+ast_hover_range_over_string_index :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s := "ABC"
+			for codepoint, inde{*}x in s {
+			}
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.index: int")
+}
+
+@(test)
+ast_hover_range_over_string_literal_codepoint :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			for codep{*}oint, index in "ABC" {
+			}
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.codepoint: rune")
+}
+
+@(test)
+ast_hover_range_over_string_literal_index :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			for codepoint, inde{*}x in "ABC" {
+			}
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.index: int")
+}
+
+@(test)
+ast_hover_range_over_string_single_value :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s := "ABC"
+			for codep{*}oint in s {
+			}
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.codepoint: rune")
+}
+
+@(test)
+ast_hover_range_over_string_typed_codepoint :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s: string = "ABC"
+			for codep{*}oint, index in s {
+			}
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.codepoint: rune")
+}
+
+@(test)
+ast_hover_range_over_string_typed_index :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s: string = "ABC"
+			for codepoint, inde{*}x in s {
+			}
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.index: int")
+}
+
+@(test)
+ast_hover_range_over_string16_codepoint :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s: string16 = "ABC"
+			for codep{*}oint, index in s {
+			}
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.codepoint: rune")
+}
+
+@(test)
+ast_hover_range_over_string_codepoint_usage :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s := "ABC"
+			for codepoint, index in s {
+				c := codep{*}oint
+			}
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.codepoint: rune")
+}
+
+@(test)
+ast_hover_range_over_string_index_usage :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			s := "ABC"
+			for codepoint, index in s {
+				i := inde{*}x
+			}
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "test.index: int")
 }

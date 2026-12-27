@@ -13,6 +13,7 @@ import "core:reflect"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:unicode/utf8"
 
 import "src:common"
 import "src:spall"
@@ -33,6 +34,7 @@ Completion_Type :: enum {
 	Comp_Lit,
 	Directive,
 	Package,
+	Attribute,
 }
 
 get_completion_list :: proc(
@@ -116,6 +118,10 @@ get_completion_list :: proc(
 		completion_type = .Directive
 	}
 
+	if is_in_attribute(&position_context) {
+		completion_type = .Attribute
+	}
+
 	if position_context.implicit {
 		completion_type = .Implicit
 	}
@@ -169,6 +175,8 @@ get_completion_list :: proc(
 		is_incomplete = get_type_switch_completion(&ast_context, &position_context, &results)
 	case .Directive:
 		is_incomplete = get_directive_completion(&ast_context, &position_context, &results)
+	case .Attribute:
+		is_incomplete = get_attribute_completion(&ast_context, &position_context, &results)
 	case .Package:
 		is_incomplete = get_package_completion(&ast_context, &position_context, &results, config)
 	}
@@ -181,9 +189,46 @@ get_completion_list :: proc(
 		arg_symbol,
 		config,
 	)
+	add_completion_text_edits(items, &position_context, completion_type, position, config)
 	list.items = items
 	list.isIncomplete = is_incomplete
 	return list, true
+}
+
+get_objc_block_capture_target :: proc(
+	ast_context: ^AstContext,
+	call: ^ast.Call_Expr,
+	param_index: int,
+) -> (Symbol, bool) {
+	capture_count := len(call.args) - 1
+	if capture_count <= 0 || param_index >= capture_count {
+		return {}, false
+	}
+
+	block_symbol, block_ok := resolve_type_expression(ast_context, call.expr)
+	if !block_ok || block_symbol.name != "objc_block" || !is_objc_intrinsics_package(block_symbol.pkg) {
+		return {}, false
+	}
+
+	handler_symbol, handler_symbol_ok := resolve_type_expression(ast_context, call.args[len(call.args) - 1])
+	if !handler_symbol_ok {
+		return {}, false
+	}
+	handler, handler_ok := handler_symbol.value.(SymbolProcedureValue)
+	if !handler_ok {
+		return {}, false
+	}
+
+	param_count := proc_total_arg_count(handler)
+	if capture_count > param_count {
+		return {}, false
+	}
+	field, field_ok := proc_field_from_list_at(handler.arg_types, param_count - capture_count + param_index)
+	if !field_ok {
+		return {}, false
+	}
+	type_expr, _ := proc_field_type_for_call(field)
+	return resolve_type_expression(ast_context, type_expr)
 }
 
 get_target_symbol :: proc(ast_context: ^AstContext, position_context: ^DocumentPositionContext) -> Maybe(Symbol) {
@@ -196,6 +241,9 @@ get_target_symbol :: proc(ast_context: ^AstContext, position_context: ^DocumentP
 					case "append", "non_zero_append":
 						return Symbol{value = SymbolDynamicArrayValue{}, pointers = 1}
 					}
+				}
+				if target, ok := get_objc_block_capture_target(ast_context, call, param_index); ok {
+					return target
 				}
 				if call_symbol, ok := resolve_type_expression(ast_context, call.expr); ok {
 					if value, ok := call_symbol.value.(SymbolProcedureValue); ok {
@@ -383,8 +431,39 @@ convert_completion_results :: proc(
 
 		item.kind = symbol_type_to_completion_kind(result.symbol.type)
 
-		if should_add_parens_snippet(position_context, config, result.symbol.type) {
-			item.insertText = fmt.tprintf("%v($0)", item.label)
+		is_objc_method := completion_type == .Selector &&
+		   result.symbol.type == .Field && .ObjC in result.symbol.flags
+		is_objc_class_method := is_objc_method && .ObjCIsClassMethod in result.symbol.flags
+		is_objc_instance_method := is_objc_method && .ObjCIsClassMethod not_in result.symbol.flags &&
+		   is_arrow_selector_access(position_context)
+		is_objc_selector_method := is_objc_class_method || is_objc_instance_method
+		if should_add_parens_snippet(position_context, config, is_objc_selector_method ? .Function : result.symbol.type) {
+			no_args := false
+			receiver_count := is_objc_instance_method ? 1 : 0
+			if proc_value, ok := result.symbol.value.(SymbolProcedureValue); is_objc_selector_method && ok {
+				no_args = get_proc_arg_count(proc_value) <= receiver_count
+			} else if group_value, ok := result.symbol.value.(SymbolProcedureGroupValue); is_objc_selector_method && ok {
+				if group, ok := group_value.group.derived.(^ast.Proc_Group); ok && len(group.args) > 0 {
+					no_args = true
+					for member_expr in group.args {
+						member, member_ok := resolve_type_expression(ast_context, member_expr)
+						if !member_ok {
+							no_args = false
+							break
+						}
+						member_proc, ok := member.value.(SymbolProcedureValue)
+						if !ok || get_proc_arg_count(member_proc) > receiver_count {
+							no_args = false
+							break
+						}
+					}
+				}
+			}
+			if is_objc_selector_method && no_args {
+				item.insertText = fmt.tprintf("%v()$0", item.label)
+			} else {
+				item.insertText = fmt.tprintf("%v($0)", item.label)
+			}
 			item.insertTextFormat = .Snippet
 			item.deprecated = .Deprecated in result.symbol.flags
 			item.command = Command {
@@ -400,6 +479,72 @@ convert_completion_results :: proc(
 	}
 
 	return items[:]
+}
+
+
+@(private = "file")
+add_completion_text_edits :: proc(
+	items: []CompletionItem,
+	position_context: ^DocumentPositionContext,
+	completion_type: Completion_Type,
+	position: common.Position,
+	config: ^common.Config,
+) {
+	if completion_type != .Identifier && completion_type != .Selector do return
+	insert_range, replace_range := get_completion_edit_ranges(position_context, position)
+	for &item in items {
+		// Preserve supplied primary edits
+		if item.textEdit != nil do continue
+		// Preserve context-specific multi-edit completions, such as auto-imports and implicit selectors.
+		if len(item.additionalTextEdits.? or_else nil) > 0 do continue
+
+		new_text := item.insertText.(string) or_else item.label
+		if config.completion_insert_replace_support {
+			item.textEdit = InsertReplaceEdit {
+				newText = new_text,
+				insert  = insert_range,
+				replace = replace_range,
+			}
+		} else {
+			item.textEdit = TextEdit {
+				newText = new_text,
+				range   = insert_range,
+			}
+		}
+	}
+}
+
+@(private = "file")
+get_completion_edit_ranges :: proc(
+	position_context: ^DocumentPositionContext,
+	position: common.Position,
+) -> (insert, replace: common.Range) {
+	insert = { start = position, end = position}
+	replace = { start = position, end = position}
+
+	src := transmute([]u8)position_context.file.src
+	cursor := position_context.position
+	if cursor < 0 || cursor > len(src) do return insert, replace
+
+	start, end := cursor, cursor
+
+	for start > 0 {
+		r, width := utf8.decode_last_rune(src[:start])
+		if width == 0 || (!tokenizer.is_letter(r) && !tokenizer.is_digit(r)) do break
+		start -= width
+	}
+
+	for end < len(src) {
+		r, width := utf8.decode_rune(src[end:])
+		if width == 0 || (!tokenizer.is_letter(r) && !tokenizer.is_digit(r)) do break
+		end += width
+	}
+
+	insert.start.character -= common.get_character_offset_u8_to_u16(cursor - start, src[start:cursor])
+	replace.start = insert.start
+	replace.end.character += common.get_character_offset_u8_to_u16(end - cursor, src[cursor:end])
+
+	return insert, replace
 }
 
 should_add_parens_snippet :: proc(position_context: ^DocumentPositionContext, config: ^common.Config, result_type: SymbolType) -> bool{
@@ -530,7 +675,7 @@ handle_matching :: proc(
 	prefix := ""
 
 	if _, ok := arg_symbol.value.(SymbolSliceValue); ok {
-		if _, ok := result_symbol.value.(SymbolDynamicArrayValue); ok {
+		if v, ok := result_symbol.value.(SymbolDynamicArrayValue); ok && v.cap == nil {
 			suffix = "[:]"
 		}
 	}
@@ -668,13 +813,80 @@ get_completion_description :: proc(ast_context: ^AstContext, symbol: Symbol) -> 
 	return get_short_signature(ast_context, symbol)
 }
 
+is_in_attribute :: proc(position_context: ^DocumentPositionContext) -> bool {
+	src := position_context.file.src
+	pos := position_context.position
+
+	if pos > len(src) {
+		return false
+	}
+
+	crossed_comma := false
+
+	for i := pos - 1; i >= 0; i -= 1 {
+		switch src[i] {
+		case '@':
+			return !position_in_comment(position_context.file, pos)
+		case '\n', ')':
+			return false
+		case ',':
+			crossed_comma = true
+		case '=':
+			if !crossed_comma {
+				return false
+			}
+		case '(', ' ', '\t', '"':
+			continue
+		case:
+			if !tokenizer.is_letter(rune(src[i])) && !tokenizer.is_digit(rune(src[i])) {
+				return false
+			}
+		}
+	}
+
+	return false
+}
+
+position_in_comment :: proc(file: ast.File, position: common.AbsolutePosition) -> bool {
+	for group in file.comments {
+		if group.pos.offset <= position && position <= group.end.offset {
+			return true
+		}
+	}
+
+	return false
+}
+
+completion_items_attributes: []CompletionResult
+
+@(init)
+_init_completion_items_attributes :: proc "contextless" () {
+	context = runtime.default_context()
+	attributes := make([dynamic]CompletionResult, 0, len(attribute_docs), allocator = context.allocator)
+	for name, doc in attribute_docs {
+		documentation := MarkupContent {
+			kind  = "markdown",
+			value = doc,
+		}
+		append(
+			&attributes,
+			CompletionResult {
+				completion_item = CompletionItem{label = name, kind = .Keyword, documentation = documentation},
+			},
+		)
+	}
+	completion_items_attributes = attributes[:]
+}
+
 get_attribute_completion :: proc(
 	ast_context: ^AstContext,
 	position_context: ^DocumentPositionContext,
-	list: ^CompletionList,
-) {
+	results: ^[dynamic]CompletionResult,
+) -> bool {
+	spall.trace(#procedure, ast_context.fullpath)
 
-
+	append(results, ..completion_items_attributes[:])
+	return false
 }
 
 completion_items_directives: []CompletionResult
@@ -790,6 +1002,9 @@ add_soa_field_completion :: proc(
 				if name == "_" {
 					continue
 				}
+				if i < len(v.from_usings) && v.from_usings[i] != -1 {
+					continue
+				}
 
 				resolved := Symbol {
 					type  = .Field,
@@ -821,6 +1036,29 @@ add_soa_field_completion :: proc(
 	}
 }
 
+// Keep indexed procedure groups intact for completion. Resolving one would
+// choose an overload before the user has supplied arguments.
+get_indexed_objc_method :: proc(expr: ^ast.Expr) -> (symbol: Symbol, found: bool) {
+	if expr == nil do return
+	selector, selector_ok := expr.derived.(^ast.Selector_Expr)
+	if !selector_ok || selector.field == nil do return
+	base, base_ok := selector.expr.derived.(^ast.Ident)
+	if !base_ok do return
+	if pkg, ok := indexer.index.collection.packages[base.name]; ok {
+		return pkg.symbols[selector.field.name]
+	}
+	return
+}
+
+is_arrow_selector_access :: proc(position_context: ^DocumentPositionContext) -> bool {
+	if position_context.selector_expr != nil {
+		if expr, ok := position_context.selector_expr.derived.(^ast.Selector_Expr); ok {
+			return expr.op.kind == .Arrow_Right
+		}
+	}
+	return position_context.arrow
+}
+
 get_selector_completion :: proc(
 	ast_context: ^AstContext,
 	position_context: ^DocumentPositionContext,
@@ -843,12 +1081,13 @@ get_selector_completion :: proc(
 		return is_incomplete
 	}
 
+	is_objc_class := selector.type == .Struct && .Variable not_in selector.flags && .ObjC in selector.flags
 	if selector.type != .Variable &&
 	   selector.type != .Field &&
 	   selector.type != .Package &&
 	   selector.type != .Enum &&
 	   selector.type != .Function &&
-	   (selector.type == .Struct && .Variable not_in selector.flags) {
+	   (selector.type == .Struct && .Variable not_in selector.flags && !is_objc_class) {
 		// We don't want completions for struct types, but we do want completions for constant variables.
 		// See tests `ast_global_non_mutable_completion` vs `ast_completion_global_selector_from_local_scope`
 		return is_incomplete
@@ -868,6 +1107,13 @@ get_selector_completion :: proc(
 	receiver_start := position_context.selector.expr_base.pos.offset
 	receiver_end := position_context.selector.expr_base.end.offset
 	receiver := position_context.file.src[receiver_start:receiver_end]
+	// Use the outer selector's operator to decide which completions to show.
+	// For `self.impl->`, we need `->`, not the `.` used to access `impl`.
+	access_expr := position_context.selector_expr
+	if access_expr == nil {
+		access_expr = position_context.selector
+	}
+	is_arrow_access := is_arrow_selector_access(position_context)
 
 	if s, ok := selector.value.(SymbolProcedureValue); ok {
 		if len(s.return_types) == 1 {
@@ -877,7 +1123,7 @@ get_selector_completion :: proc(
 		}
 	}
 
-	if config.enable_fake_method {
+	if config.enable_fake_method && !is_objc_class {
 		append_method_completion(ast_context, selector, position_context, results, receiver)
 	}
 
@@ -885,12 +1131,14 @@ get_selector_completion :: proc(
 	case SymbolFixedArrayValue:
 		is_incomplete = true
 		append_magic_array_like_completion(position_context, selector, results)
-		add_fixed_array_selector_completions(v, field, results)
+		if .Soa not_in selector.flags {
+			add_fixed_array_selector_completions(v, field, results)
+		}
 		add_soa_field_completion(ast_context, selector, v.expr, v.len, results, selector.name)
 	case SymbolUnionValue:
 		is_incomplete = false
 
-		append_magic_union_completion(position_context, selector, results)
+		append_magic_union_completion(position_context, receiver, results)
 
 		for type in v.types {
 			if symbol, ok := resolve_type_expression(ast_context, type); ok {
@@ -993,7 +1241,49 @@ get_selector_completion :: proc(
 
 	case SymbolStructValue:
 		is_incomplete = false
-		for name, i in v.names {
+		is_objc_value := .ObjC in selector.flags || len(v.objc_ivars) > 0
+
+		// The same Objective-C type can be reached through several using paths.
+		// Resolve each type's methods only through its nearest path.
+		skipped_usings := make(map[int]bool, context.temp_allocator)
+		if is_objc_value && is_arrow_access {
+			nearest_usings := make(map[ObjcStructKey]int, context.temp_allocator)
+			for using_index in v.usings {
+				using_type := resolve_type_expression(ast_context, v.types[using_index]) or_continue
+				if .ObjC not_in using_type.flags do continue
+				key := ObjcStructKey{pkg = using_type.pkg, name = using_type.name}
+				if previous, seen := nearest_usings[key]; seen {
+					if previous == using_index do continue
+					depth := 0
+					for index := using_index; index != -1; index = v.from_usings[index] do depth += 1
+					previous_depth := 0
+					for index := previous; index != -1; index = v.from_usings[index] do previous_depth += 1
+					if depth < previous_depth {
+						skipped_usings[previous] = true
+						nearest_usings[key] = using_index
+					} else {
+						skipped_usings[using_index] = true
+					}
+				} else {
+					nearest_usings[key] = using_index
+				}
+			}
+		}
+
+		objc_field: for name, i in v.names {
+			for using_index := v.from_usings[i]; using_index != -1; using_index = v.from_usings[using_index] {
+				if skipped_usings[using_index] do continue objc_field
+			}
+			is_objc_ivar := symbol_struct_value_has_objc_ivar(v, i)
+
+			// Value dot access only needs ivars. Fake methods are already added above,
+			// so resolving expanded Objective-C methods would be wasted work.
+			if is_objc_value && !is_arrow_access && !is_objc_ivar && !is_objc_class {
+				continue
+			}
+			if is_objc_class && is_objc_ivar {
+				continue
+			}
 			if name == "_" {
 				if is_struct_field_using(v, i) {
 					if symbol, ok := resolve_type_expression(ast_context, v.types[i]); ok {
@@ -1006,24 +1296,47 @@ get_selector_completion :: proc(
 			}
 
 			if is_struct_field_hidden(name, selector, ast_context, config) do continue
+			indexed_symbol, indexed := get_indexed_objc_method(v.types[i])
+			if is_objc_class && indexed && .ObjCIsClassMethod not_in indexed_symbol.flags do continue
 
-			if symbol, ok := resolve_type_expression(ast_context, v.types[i]); ok {
-				if expr, ok := position_context.selector.derived.(^ast.Selector_Expr); ok {
-					if expr.op.kind == .Arrow_Right {
-						if symbol.type != .Function && symbol.type != .Type_Function {
+			symbol := indexed_symbol
+			_, is_objc_group := indexed_symbol.value.(SymbolProcedureGroupValue)
+			ok := indexed && .ObjC in indexed_symbol.flags && is_objc_group
+			if !ok {
+				symbol, ok = resolve_type_expression(ast_context, v.types[i])
+			}
+			if ok {
+				if is_objc_class && .ObjCIsClassMethod not_in symbol.flags {
+					continue
+				}
+				if expr, ok := access_expr.derived.(^ast.Selector_Expr); ok {
+					if is_arrow_access {
+						if !is_objc_ivar && symbol.type != .Function && symbol.type != .Type_Function {
 							continue
 						}
 						if .ObjCIsClassMethod in symbol.flags {
 							assert(.ObjC in symbol.flags)
 							continue
 						}
-					} else if .ObjC in selector.flags {
+					} else if .ObjC in selector.flags && !is_objc_ivar && !is_objc_class {
 						continue
 					}
 				}
 
 				construct_struct_field_symbol(&symbol, selector.name, v, i)
-				append(results, CompletionResult{symbol = symbol})
+				result := CompletionResult{symbol = symbol}
+				if is_objc_ivar {
+					// Keep ivars ahead of methods regardless of package scoring.
+					result.score = 2
+				} else if is_objc_class || (is_objc_value && is_arrow_access) {
+					// Each using hop ranks below a method declared on the nearer class.
+					using_index := v.from_usings[i]
+					for using_index != -1 {
+						result.score -= 2
+						using_index = v.from_usings[using_index]
+					}
+				}
+				append(results, result)
 
 				if is_struct_field_using(v, i) {
 					if value, ok := symbol.value.(SymbolFixedArrayValue); ok {
@@ -1841,6 +2154,11 @@ get_identifier_completion :: proc(
 		}
 	}
 
+	for _, label in ast_context.labels {
+		symbol := make_symbol_label_from_ast(ast_context, label)
+		append(results, CompletionResult{symbol = symbol})
+	}
+
 	return is_incomplete
 }
 
@@ -1930,11 +2248,11 @@ search_for_packages :: proc(fullpath: string) -> []string {
 
 	fh, err := os.open(fullpath)
 
-	if err != 0 {
+	if err != nil {
 		return {}
 	}
 
-	if files, err := os.read_dir(fh, 0, context.temp_allocator); err == 0 {
+	if files, err := os.read_dir(fh, 0, context.temp_allocator); err == nil {
 		for file in files {
 			if file.type == .Directory {
 				append(&packages, file.fullpath)
@@ -2058,25 +2376,34 @@ get_type_switch_completion :: proc(
 	return is_incomplete
 }
 
-get_core_insert_package_if_non_existent :: proc(ast_context: ^AstContext, pkg: string) -> (TextEdit, bool) {
-	builder := strings.builder_make(context.temp_allocator)
+/*
+	Returns the zero indexed line where a new import statement should be inserted.
 
+	The ast positions are one indexed, while the lsp positions are zero indexed.
+*/
+get_import_insert_line :: proc(ast_context: ^AstContext) -> int {
+	if len(ast_context.file.imports) > 0 {
+		first_import_line := max(int)
+		for import_decl in ast_context.file.imports {
+			first_import_line = min(first_import_line, import_decl.pos.line)
+		}
+
+		//the zero indexed line of the first import
+		return first_import_line - 1
+	}
+	//directly below the package declaration, the one indexed line number of the
+	//package declaration is the zero indexed line number of the line below it
+	return ast_context.file.pkg_decl.end.line
+}
+
+get_core_insert_package_if_non_existent :: proc(ast_context: ^AstContext, pkg: string) -> (TextEdit, bool) {
 	for imp in ast_context.imports {
 		if imp.base == pkg {
 			return {}, false
 		}
 	}
-
-	strings.write_string(&builder, fmt.tprintf("import \"core:%v\" \n", pkg))
-
-	return {
-			newText = strings.to_string(builder),
-			range = {
-				start = {line = ast_context.file.pkg_decl.end.line + 1, character = 0},
-				end = {line = ast_context.file.pkg_decl.end.line + 1, character = 0},
-			},
-		},
-		true
+	import_edit := get_import_edit(ast_context, "core", pkg)
+	return import_edit, true
 }
 
 get_range_from_selection_start_to_dot :: proc(position_context: ^DocumentPositionContext) -> (common.Range, bool) {
@@ -2089,13 +2416,70 @@ get_range_from_selection_start_to_dot :: proc(position_context: ^DocumentPositio
 	return {}, false
 }
 
+Completion_Ranges :: struct {
+	remove:  common.Range, //the selector and the operator that follows it
+	replace: common.Range, //the text that was typed after the operator
+}
+
+get_selector_completion_ranges :: proc(position_context: ^DocumentPositionContext) -> (ranges: Completion_Ranges, ok: bool) {
+	if position_context.selector == nil {
+		return {}, false
+	}
+
+	src := transmute([]u8)position_context.file.src
+	cursor := position_context.position
+
+	if cursor < 0 || cursor > len(src) {
+		return {}, false
+	}
+
+	selector_end := position_context.selector.end.offset
+
+	// The cursor has to be behind the selector, otherwise the completion is
+	// not for the selector.
+	if cursor <= selector_end {
+		return {}, false
+	}
+
+	//The text that was typed after the operator. It never reaches behind the
+	//selector, in that case the completion is not for the selector.
+	word_start, word_end := cursor, cursor
+
+	for word_start > selector_end {
+		r, width := utf8.decode_last_rune(src[:word_start])
+		if width == 0 || (!tokenizer.is_letter(r) && !tokenizer.is_digit(r)) do break
+		word_start -= width
+	}
+
+	for word_end < len(src) {
+		r, width := utf8.decode_rune(src[word_end:])
+		if width == 0 || (!tokenizer.is_letter(r) && !tokenizer.is_digit(r)) do break
+		word_end += width
+	}
+
+	cursor_position := common.get_relative_token_position(cursor, src, 0)
+
+	start_character := cursor_position.character -
+		common.get_character_offset_u8_to_u16(cursor - word_start, src[word_start:cursor])
+	end_character := cursor_position.character +
+		common.get_character_offset_u8_to_u16(word_end - cursor, src[cursor:word_end])
+
+	selector_range := common.get_token_range(position_context.selector, position_context.file.src)
+
+	return Completion_Ranges {
+		remove  = {start = selector_range.start, end = {line = cursor_position.line, character = start_character}},
+		replace = {
+			start = {line = cursor_position.line, character = start_character},
+			end   = {line = cursor_position.line, character = end_character},
+		},
+	}, true
+}
+
 /*
-	Returns the one based indexed line of the bottom most declaration, comment or import in the file,
-	and whether that line is an import.
+	Returns the one based indexed line of the bottom most declaration, comment or import in the file.
 */
-find_most_bottom_line_number :: proc(ast_context: ^AstContext) -> (int, bool) {
+find_most_bottom_line_number :: proc(ast_context: ^AstContext) -> int {
 	most_bottom_line := 0
-	is_import := false
 	for decl in ast_context.file.decls {
 		most_bottom_line = max(decl.end.line, most_bottom_line)
 	}
@@ -2105,13 +2489,48 @@ find_most_bottom_line_number :: proc(ast_context: ^AstContext) -> (int, bool) {
 	}
 
 	for import_node in ast_context.file.imports {
-		if import_node.end.line >= most_bottom_line {
-			most_bottom_line = import_node.end.line
-			is_import = true
-		}
+		most_bottom_line = max(import_node.end.line, most_bottom_line)
 	}
 
-	return most_bottom_line, is_import
+	return most_bottom_line
+}
+
+/*
+	Returns the text edit that adds an import statement.
+*/
+get_import_edit :: proc(ast_context: ^AstContext, collection, pkg: string) -> TextEdit {
+	insert_line := get_import_insert_line(ast_context)
+	return {
+		range = {
+			start = {line = insert_line, character = 0},
+			end = {line = insert_line, character = 0},
+		},
+		newText = fmt.tprintf("import \"%v:%v\"\n", collection, pkg),
+	}
+}
+
+/*
+	Returns the text edit that adds an import statement at the bottom of the file.
+*/
+get_import_to_bottom_edit :: proc(ast_context: ^AstContext, collection, pkg: string) -> TextEdit {
+	most_bottom_line := find_most_bottom_line_number(ast_context)
+	most_bottom_line -= 1 //go to zero based indexing
+
+	//the package declaration is always there, so this is always a line of the file
+	insert_line := max(most_bottom_line, ast_context.file.pkg_decl.end.line - 1)
+
+	insert_col := 0
+	if col, ok := common.get_last_column(insert_line, transmute([]u8)ast_context.file.src); ok {
+		insert_col = col
+	}
+
+	return {
+		range = {
+			start = {line = insert_line, character = insert_col},
+			end = {line = insert_line, character = insert_col},
+		},
+		newText = fmt.tprintf("\nimport \"%v:%v\"", collection, pkg),
+	}
 }
 
 append_non_imported_packages :: proc(
@@ -2128,7 +2547,7 @@ append_non_imported_packages :: proc(
 	i := len(items)
 	for collection, pkgs in build_cache.pkg_aliases {
 		for pkg in pkgs {
-			fullpath := path.join({config.collections[collection], pkg})
+			fullpath := path.join({config.collections[collection], pkg}, context.temp_allocator)
 			found := false
 
 			for doc_pkg in ast_context.imports {
@@ -2138,28 +2557,12 @@ append_non_imported_packages :: proc(
 			}
 
 			if !found {
-				pkg_decl := ast_context.file.pkg_decl
-
 				import_edit : TextEdit
 
 				if config.enable_add_import_to_bottom {
-					most_bottom_line, is_import := find_most_bottom_line_number(ast_context)
-
-					import_edit = TextEdit {
-						range = {
-							start = {line = most_bottom_line, character = 0},
-							end = {line = most_bottom_line, character = 0},
-						},
-						newText = is_import ? fmt.tprintf("import \"%v:%v\"\n", collection, pkg) : fmt.tprintf("\nimport \"%v:%v\"", collection, pkg),
-					}
+					import_edit = get_import_to_bottom_edit(ast_context, collection, pkg)
 				} else {
-					import_edit = TextEdit {
-						range = {
-							start = {line = pkg_decl.end.line + 1, character = 0},
-							end = {line = pkg_decl.end.line + 1, character = 0},
-						},
-						newText = fmt.tprintf("import \"%v:%v\"\n", collection, pkg),
-					}
+					import_edit = get_import_edit(ast_context, collection, pkg)
 				}
 
 				additionalTextEdits := make([]TextEdit, 1, context.temp_allocator)
@@ -2239,7 +2642,7 @@ append_magic_map_completion :: proc(
 	symbol: Symbol,
 	results: ^[dynamic]CompletionResult,
 ) {
-	range, ok := get_range_from_selection_start_to_dot(position_context)
+	ranges, ok := get_selector_completion_ranges(position_context)
 
 	if !ok {
 		return
@@ -2255,13 +2658,8 @@ append_magic_map_completion :: proc(
 		append(results, CompletionResult{completion_item = item})
 	}
 
-	remove_range := common.Range {
-		start = range.start,
-		end   = range.end,
-	}
-
 	remove_edit := TextEdit {
-		range   = remove_range,
+		range   = ranges.remove,
 		newText = "",
 	}
 
@@ -2284,7 +2682,7 @@ append_magic_map_completion :: proc(
 			additionalTextEdits = additionalTextEdits,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("for ${{1:k}}, ${{2:v}} in %v {{\n\t$0 \n}}", dereferenced_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			insertTextFormat = .Snippet,
 			InsertTextMode = .adjustIndentation,
@@ -2301,7 +2699,7 @@ append_magic_map_completion :: proc(
 			label = "len",
 			kind = .Function,
 			detail = "len",
-			textEdit = TextEdit{newText = text, range = {start = range.end, end = range.end}},
+			textEdit = TextEdit{newText = text, range = ranges.replace},
 			additionalTextEdits = additionalTextEdits,
 		}
 
@@ -2316,7 +2714,7 @@ append_magic_map_completion :: proc(
 			label = "cap",
 			kind = .Function,
 			detail = "cap",
-			textEdit = TextEdit{newText = text, range = {start = range.end, end = range.end}},
+			textEdit = TextEdit{newText = text, range = ranges.replace},
 			additionalTextEdits = additionalTextEdits,
 		}
 
@@ -2340,7 +2738,7 @@ append_magic_map_completion :: proc(
 			detail = name,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("%s(%v)", name, ptr_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			additionalTextEdits = additionalTextEdits,
 		}
@@ -2358,7 +2756,7 @@ append_magic_map_completion :: proc(
 			additionalTextEdits = additionalTextEdits,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("%s(%v, $0)", name, ptr_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			insertTextFormat = .Snippet,
 			InsertTextMode = .adjustIndentation,
@@ -2370,6 +2768,10 @@ append_magic_map_completion :: proc(
 
 get_expression_string_from_position_context :: proc(position_context: ^DocumentPositionContext) -> string {
 	src := position_context.file.src
+	if position_context.selector != nil {
+		return src[position_context.selector.pos.offset:position_context.selector.end.offset]
+	}
+
 	if position_context.call != nil {
 		if call_expr, ok := position_context.call.derived.(^ast.Call_Expr); ok {
 			if position_in_node(call_expr.expr, position_context.position) {
@@ -2377,10 +2779,6 @@ get_expression_string_from_position_context :: proc(position_context: ^DocumentP
 			}
 		}
 
-	}
-
-	if position_context.selector != nil {
-		return src[position_context.selector.pos.offset:position_context.selector.end.offset]
 	}
 
 	if position_context.field != nil {
@@ -2401,19 +2799,14 @@ append_magic_array_like_completion :: proc(
 		return
 	}
 
-	range, ok := get_range_from_selection_start_to_dot(position_context)
+	ranges, ok := get_selector_completion_ranges(position_context)
 
 	if !ok {
 		return
 	}
 
-	remove_range := common.Range {
-		start = range.start,
-		end   = range.end,
-	}
-
 	remove_edit := TextEdit {
-		range   = remove_range,
+		range   = ranges.remove,
 		newText = "",
 	}
 
@@ -2435,7 +2828,7 @@ append_magic_array_like_completion :: proc(
 			label = "len",
 			kind = .Function,
 			detail = "len",
-			textEdit = TextEdit{newText = text, range = {start = range.end, end = range.end}},
+			textEdit = TextEdit{newText = text, range = ranges.replace},
 			additionalTextEdits = additionalTextEdits,
 		}
 
@@ -2451,7 +2844,7 @@ append_magic_array_like_completion :: proc(
 			additionalTextEdits = additionalTextEdits,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("for i in %v {{\n\t$0 \n}}", dereferenced_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			insertTextFormat = .Snippet,
 			InsertTextMode = .adjustIndentation,
@@ -2473,7 +2866,7 @@ append_magic_array_like_completion :: proc(
 			label = "cap",
 			kind = .Function,
 			detail = "cap",
-			textEdit = TextEdit{newText = text, range = {start = range.end, end = range.end}},
+			textEdit = TextEdit{newText = text, range = ranges.replace},
 			additionalTextEdits = additionalTextEdits,
 		}
 
@@ -2507,7 +2900,7 @@ append_magic_array_like_completion :: proc(
 			detail = name,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("%s(%v)", name, ptr_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			additionalTextEdits = additionalTextEdits,
 		}
@@ -2538,7 +2931,7 @@ append_magic_array_like_completion :: proc(
 			additionalTextEdits = additionalTextEdits,
 			textEdit = TextEdit {
 				newText = fmt.tprintf("%s(%v, $0)", name, ptr_symbol_str),
-				range = {start = range.end, end = range.end},
+				range = ranges.replace,
 			},
 			insertTextFormat = .Snippet,
 			InsertTextMode = .adjustIndentation,
@@ -2550,22 +2943,17 @@ append_magic_array_like_completion :: proc(
 
 append_magic_union_completion :: proc(
 	position_context: ^DocumentPositionContext,
-	symbol: Symbol,
+	receiver: string,
 	items: ^[dynamic]CompletionResult,
 ) {
-	range, ok := get_range_from_selection_start_to_dot(position_context)
+	ranges, ok := get_selector_completion_ranges(position_context)
 
 	if !ok {
 		return
 	}
 
-	remove_range := common.Range {
-		start = range.start,
-		end   = range.end,
-	}
-
 	remove_edit := TextEdit {
-		range   = remove_range,
+		range   = ranges.remove,
 		newText = "",
 	}
 
@@ -2580,8 +2968,8 @@ append_magic_union_completion :: proc(
 			detail = "switch",
 			additionalTextEdits = additionalTextEdits,
 			textEdit = TextEdit {
-				newText = fmt.tprintf("switch v in %v {{\n\t$0 \n}}", symbol.name),
-				range = {start = range.end, end = range.end},
+				newText = fmt.tprintf("switch v in %v {{\n\t$0 \n}}", receiver),
+				range = ranges.replace,
 			},
 			insertTextFormat = .Snippet,
 			InsertTextMode = .adjustIndentation,

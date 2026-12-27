@@ -485,7 +485,10 @@ get_symbol_return_value :: proc(
 		}
 
 		if is_proc_return {
-			return_len = len(sym_val.return_types)
+			return_len = 0
+			for &ret in sym_val.return_types {
+				return_len += max(len(ret.names), 1)
+			}
 
 			if return_len == 1 {
 				expr, str, _ = get_expr_return_value(
@@ -501,18 +504,18 @@ get_symbol_return_value :: proc(
 			cl := new_type(ast.Comp_Lit, n.pos, n.end, allocator)
 			cl.elems = make([]^ast.Expr, return_len, allocator)
 
-			for i in 0 ..< return_len {
-				val, _, _ := get_expr_return_value(
-					ast_context,
-					sym_val.return_types[i].type,
-					is_proc_return,
-					allocator,
-				) or_return
+			ind := 0
+			for &ret in sym_val.return_types {
+				val, _, _ := get_expr_return_value(ast_context, ret.type, is_proc_return, allocator) or_return
 
-				cl.elems[i] = val
+				count := max(len(ret.names), 1)
+				for _ in 0 ..< count {
+					cl.elems[ind] = val
+					ind += 1
+				}
 			}
 
-			return cl, node_to_string(&expr.expr_base), return_len, true
+			return cl, node_to_string(&cl.expr_base), return_len, true
 		}
 
 		expr = symbol_to_expr(symbol, ast_context.fullpath, allocator)

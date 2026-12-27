@@ -12,6 +12,7 @@ DiagnosticType :: enum {
 	Syntax,
 	Unused,
 	Check,
+	Inactive,
 }
 
 diagnostics: [DiagnosticType]map[string][dynamic]Diagnostic
@@ -101,6 +102,7 @@ clear_diagnostics :: proc(type: DiagnosticType) {
 		for diagnostic in diagnostic_array {
 			delete(diagnostic.message)
 			delete(diagnostic.code)
+			delete(diagnostic.tags)
 		}
 		clear(&diagnostic_array)
 	}
@@ -121,7 +123,16 @@ get_merged_diagnostics :: proc() -> map[string][dynamic]Diagnostic {
 				diagnostic_array = &merged_diagnostics[k]
 			}
 
-			append(diagnostic_array, ..v[:])
+			// cloned, as another thread can free them once this is unlocked
+			for diagnostic in v {
+				diagnostic := diagnostic
+				diagnostic.message = strings.clone(diagnostic.message, context.temp_allocator)
+				diagnostic.code = strings.clone(diagnostic.code, context.temp_allocator)
+				if diagnostic.tags != nil {
+					diagnostic.tags = slice.clone(diagnostic.tags, context.temp_allocator)
+				}
+				append(diagnostic_array, diagnostic)
+			}
 		}
 	}
 	return merged_diagnostics

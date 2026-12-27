@@ -112,11 +112,11 @@ parse_file :: proc (p: ^parser.Parser, file: ^ast.File, allocator := context.all
 	return parser.parse_file(p, file)
 }
 
-get_attribute_objc_type :: proc(attributes: []^ast.Attribute) -> ^ast.Expr {
+get_attribute_type :: proc(attributes: []^ast.Attribute, name: string) -> ^ast.Expr {
 	for attribute in attributes {
 		for elem in attribute.elems {
 			if assign, ok := elem.derived.(^ast.Field_Value); ok {
-				if ident, ok := assign.field.derived.(^ast.Ident); ok && ident.name == "objc_type" {
+				if ident, ok := assign.field.derived.(^ast.Ident); ok && ident.name == name {
 					return assign.value
 				}
 			}
@@ -126,7 +126,19 @@ get_attribute_objc_type :: proc(attributes: []^ast.Attribute) -> ^ast.Expr {
 	return nil
 }
 
-get_attribute_objc_name :: proc(attributes: []^ast.Attribute) -> (string, bool) {
+get_attribute_objc_type :: proc(attributes: []^ast.Attribute) -> ^ast.Expr {
+	return get_attribute_type(attributes, "objc_type")
+}
+
+get_attribute_objc_ivar :: proc(attributes: []^ast.Attribute) -> ^ast.Expr {
+	return get_attribute_type(attributes, "objc_ivar")
+}
+
+get_attribute_objc_superclass :: proc(attributes: []^ast.Attribute) -> ^ast.Expr {
+	return get_attribute_type(attributes, "objc_superclass")
+}
+
+get_attribute_objc_name :: proc(attributes: []^ast.Attribute, proc_name := "") -> (string, bool) {
 	for attribute in attributes {
 		for elem in attribute.elems {
 			if assign, ok := elem.derived.(^ast.Field_Value); ok {
@@ -136,6 +148,18 @@ get_attribute_objc_name :: proc(attributes: []^ast.Attribute) -> (string, bool) 
 					}
 				}
 
+			}
+		}
+	}
+
+	// With no explicit objc_name, only strip the prefix matching the declared objc_type.
+	if objc_type := get_attribute_objc_type(attributes); objc_type != nil {
+		if ident, ok := objc_type.derived.(^ast.Ident); ok {
+			type_name_len := len(ident.name)
+			if len(proc_name) > type_name_len + 1 &&
+			   proc_name[type_name_len] == '_' &&
+			   proc_name[:type_name_len] == ident.name {
+				return proc_name[type_name_len + 1:], true
 			}
 		}
 	}
@@ -413,7 +437,6 @@ collect_value_decl :: proc(
 		return
 	}
 	comment, _ := get_file_comment(file, value_decl.pos.line)
-
 	attributes := merge_attributes(value_decl.attributes[:], foreign_attrs)
 
 	global_expr := GlobalExpr {
@@ -471,6 +494,7 @@ collect_value_decl :: proc(
 			}
 		}
 		if value_decl.type != nil {
+			global_expr.flags += {.Variable}
 			global_expr.expr = value_decl.type
 			global_expr.type_expr = value_decl.type
 			append(exprs, global_expr)
@@ -698,11 +722,11 @@ free_ast_comment :: proc(a: ^ast.Comment_Group, allocator: mem.Allocator) {
 	if a == nil {
 		return
 	}
-
-	if len(a.list) > 0 {
-		delete(a.list, allocator)
+	for t in a.list {
+		delete(t.text, allocator)
+		delete(t.pos.file, allocator)
 	}
-
+	delete(a.list, allocator)
 	free(a, allocator)
 }
 
@@ -819,20 +843,16 @@ free_ast_node :: proc(node: ^ast.Node, allocator: mem.Allocator) {
 		free_ast(n.stmt, allocator)
 	case ^ast.For_Stmt:
 		free_ast(n.label, allocator)
+		free_ast(n.unroll_args, allocator)
 		free_ast(n.init, allocator)
 		free_ast(n.cond, allocator)
 		free_ast(n.post, allocator)
-		free_ast(n.body, allocator)
-	case ^ast.Unroll_Range_Stmt:
-		free_ast(n.label, allocator)
-		free_ast(n.val0, allocator)
-		free_ast(n.val1, allocator)
-		free_ast(n.expr, allocator)
 		free_ast(n.body, allocator)
 	case ^ast.Range_Stmt:
 		free_ast(n.label, allocator)
 		free_ast(n.init, allocator)
 		free_ast(n.vals, allocator)
+		free_ast(n.unroll_args, allocator)
 		free_ast(n.expr, allocator)
 		free_ast(n.body, allocator)
 	case ^ast.Case_Clause:
@@ -907,6 +927,8 @@ free_ast_node :: proc(node: ^ast.Node, allocator: mem.Allocator) {
 	case ^ast.Struct_Type:
 		free_ast(n.poly_params, allocator)
 		free_ast(n.align, allocator)
+		free_ast(n.min_field_align, allocator)
+		free_ast(n.max_field_align, allocator)
 		free_ast(n.fields, allocator)
 		free_ast(n.where_clauses, allocator)
 	case ^ast.Union_Type:
@@ -926,17 +948,21 @@ free_ast_node :: proc(node: ^ast.Node, allocator: mem.Allocator) {
 	case ^ast.Multi_Pointer_Type:
 		free_ast(n.elem, allocator)
 	case ^ast.Matrix_Type:
+		free_ast(n.row_count, allocator)
+		free_ast(n.column_count, allocator)
 		free_ast(n.elem, allocator)
 	case ^ast.Relative_Type:
 		free_ast(n.tag, allocator)
 		free_ast(n.type, allocator)
 	case ^ast.Bit_Field_Type:
 		free_ast(n.backing_type, allocator)
-		for field in n.fields do free_ast(field, allocator)
+		free_ast(n.fields, allocator)
 	case ^ast.Bit_Field_Field:
 		free_ast(n.name, allocator)
 		free_ast(n.type, allocator)
 		free_ast(n.bit_size, allocator)
+		free_ast_comment(n.docs, allocator)
+		free_ast_comment(n.comments, allocator)
 	case ^ast.Or_Else_Expr:
 		free_ast(n.x, allocator)
 		free_ast(n.y, allocator)
@@ -949,6 +975,38 @@ free_ast_node :: proc(node: ^ast.Node, allocator: mem.Allocator) {
 		free_ast(n.expr, allocator)
 		free_ast(n.row_index, allocator)
 		free_ast(n.column_index, allocator)
+	case ^ast.Asm_Instruction:
+		free_ast(n.name, allocator)
+		free_ast(n.operands, allocator)
+	case ^ast.Asm_Template:
+		free_ast(n.type, allocator)
+		free_ast(n.specs, allocator)
+		free_ast(n.instructions, allocator)
+		free_ast(n.clobbers, allocator)
+	case ^ast.Asm_Spec:
+		free_ast(n.name, allocator)
+		free_ast(n.tied_name, allocator)
+		free_ast(n.type, allocator)
+		free_ast(n.value, allocator)
+		free_ast(n.directives, allocator)
+	case ^ast.Asm_Clobber:
+		free_ast(n.value, allocator)
+	case ^ast.Asm_Register:
+	case ^ast.Asm_Label:
+	case ^ast.Asm_Label_Decl:
+		free_ast(n.label, allocator)
+	case ^ast.Asm_Memory_Operand:
+		free_ast(n.segment_override, allocator)
+		free_ast(n.base, allocator)
+		free_ast(n.index, allocator)
+		free_ast(n.scale, allocator)
+		free_ast(n.disp, allocator)
+		free_ast(n.type, allocator)
+	case ^ast.Asm_Register_Group:
+		free_ast(n.registers, allocator)
+		free_ast(n.type, allocator)
+	case ^ast.Asm_Directive:
+		free_ast(n.operands, allocator)
 	case:
 		panic(fmt.aprintf("free Unhandled node kind: %v", node.derived))
 	}
@@ -1189,8 +1247,8 @@ node_equal_node :: proc(a, b: ^ast.Node) -> bool {
 	Returns the string representation of a type. This allows us to print the signature without storing it in the indexer as a string(saving memory).
 */
 
-node_to_string :: proc(node: ^ast.Node, remove_pointers := false) -> string {
-	builder := strings.builder_make(context.temp_allocator)
+node_to_string :: proc(node: ^ast.Node, remove_pointers := false, allocator := context.temp_allocator) -> string {
+	builder := strings.builder_make(allocator)
 
 	build_string(node, &builder, remove_pointers)
 
@@ -1415,7 +1473,10 @@ build_string_node :: proc(node: ^ast.Node, builder: ^strings.Builder, remove_poi
 		strings.write_string(builder, "}")
 	case ^ast.Enum_Type:
 		strings.write_string(builder, "enum")
-		build_string(n.base_type, builder, remove_pointers)
+		if n.base_type != nil {
+			strings.write_string(builder, " ")
+			build_string(n.base_type, builder, remove_pointers)
+		}
 		strings.write_string(builder, "{")
 		for field, i in n.fields {
 			if i != 0 {
@@ -1473,92 +1534,6 @@ repeat :: proc(value: string, count: int, allocator := context.allocator) -> str
 		return ""
 	}
 	return strings.repeat(value, count, allocator)
-}
-
-// Corrects docs and comments on a Struct_Type. Creates new nodes and adds them to the provided struct
-// using the provided allocator, so `v` should have the same lifetime as the allocator.
-construct_struct_field_docs :: proc(file: ast.File, v: ^ast.Struct_Type, allocator := context.temp_allocator) {
-	if v.fields == nil {
-		return
-	}
-	for field, i in v.fields.list {
-		// There is currently a bug in the odin parser where it adds line comments for a field to the
-		// docs of the following field, we address this problem here.
-		// see https://github.com/odin-lang/Odin/issues/5353
-		// Edit 2025-07-12 it looks like the comments are now added (for structs), however the comments are still
-		// incorrectly added to the following fields docs, and there's an issue where it will only
-		// append the comment if there is a ',' at the end of the line (meaning it can easily be
-		// skipped on the last line) eg
-		// Foo :: struct {
-		//     foo: int // my int <-- skipped as no ',' after 'int'
-		// }
-
-		// remove any unwanted docs
-		if i != len(v.fields.list) - 1 {
-			next_field := v.fields.list[i + 1]
-			if next_field.docs != nil && len(next_field.docs.list) > 0 {
-				list := next_field.docs.list
-				if list[0].pos.line == field.pos.line {
-					// if the comment is missing from the appropriate field, we add it (for older versions of the parser)
-					if field.comment == nil {
-						field.comment = new_type(ast.Comment_Group, list[0].pos, parser.end_pos(list[0]), allocator)
-						field.comment.list = list[:1]
-					}
-					if len(list) > 1 {
-						next_field.docs = new_type(
-							ast.Comment_Group,
-							list[1].pos,
-							parser.end_pos(list[len(list) - 2]),
-							allocator,
-						)
-						next_field.docs.list = list[1:]
-					} else {
-						next_field.docs = nil
-					}
-				}
-			}
-		} else if field.comment == nil {
-			// We need to check the file to see if it contains a line comment as it might be skipped
-			field.comment, _ = get_file_comment(file, field.pos.line, allocator = allocator)
-		}
-	}
-}
-
-// Corrects docs and comments on a Bit_Field_Type. Creates new nodes and adds them to the provided bit_field
-// using the provided allocator, so `v` should have the same lifetime as the allocator.
-construct_bit_field_field_docs :: proc(file: ast.File, v: ^ast.Bit_Field_Type, allocator := context.temp_allocator) {
-	for field, i in v.fields {
-		// There is currently a bug in the odin parser where it adds line comments for a field to the
-		// docs of the following field, we address this problem here.
-		// see https://github.com/odin-lang/Odin/issues/5353
-		// We check if the comment is at the start of the next field
-		if i != len(v.fields) - 1 {
-			next_field := v.fields[i + 1]
-			if next_field.docs != nil && len(next_field.docs.list) > 0 {
-				list := next_field.docs.list
-				if list[0].pos.line == field.pos.line {
-					if field.comments == nil {
-						field.comments = new_type(ast.Comment_Group, list[0].pos, parser.end_pos(list[0]), allocator)
-						field.comments.list = list[:1]
-					}
-					if len(list) > 1 {
-						next_field.docs = new_type(
-							ast.Comment_Group,
-							list[1].pos,
-							parser.end_pos(list[len(list) - 2]),
-							allocator,
-						)
-						next_field.docs.list = list[1:]
-					} else {
-						next_field.docs = nil
-					}
-				}
-			}
-		} else if field.comments == nil {
-			// We need to check the file to see if it contains a line comment as there is no next field
-			field.comments, _ = get_file_comment(file, field.pos.line, allocator = allocator)
-		}
-	}
 }
 
 // Retrives the comment group from the specified line of the file

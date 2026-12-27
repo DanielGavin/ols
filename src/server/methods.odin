@@ -55,8 +55,14 @@ append_method_completion :: proc(
 		return
 	}
 
-	remove_edit, ok := create_remove_edit(position_context)
+	ranges, ok := get_selector_completion_ranges(position_context)
 	if !ok do return
+
+	remove_edit := make([]TextEdit, 1, context.temp_allocator)
+	remove_edit[0] = TextEdit {
+		range   = ranges.remove,
+		newText = "",
+	}
 
 	if value, is_untyped := selector_symbol.value.(SymbolUntypedValue); is_untyped {
 		for c in untyped_map[value.type] {
@@ -71,13 +77,15 @@ append_method_completion :: proc(
 				selector_symbol.pointers,
 				receiver,
 				remove_edit,
+				ranges.replace,
 				results,
 			)
 		}
 	} else {
 		seen := make(map[^ast.Expr]struct {}, context.temp_allocator)
+		seen_objc := make(map[ObjcStructKey]struct {}, context.temp_allocator)
 		seen[selector_symbol.type_expr] = {}
-		_collect_type_methods(ast_context, selector_symbol, position_context, results, receiver, remove_edit, &seen)
+		_collect_type_methods(ast_context, selector_symbol, position_context, results, receiver, remove_edit, ranges.replace, &seen, &seen_objc)
 	}
 
 	_collect_type_methods :: proc (
@@ -87,8 +95,16 @@ append_method_completion :: proc(
 		results:          ^[dynamic]CompletionResult,
 		receiver:         string,
 		remove_edit:      []TextEdit,
+		replace_range:    common.Range,
 		seen:             ^map[^ast.Expr]struct {},
+		seen_objc:        ^map[ObjcStructKey]struct {},
 	) {
+		if .ObjC in symbol.flags {
+			key := ObjcStructKey{pkg = symbol.pkg, name = symbol.name}
+			if key in seen_objc^ do return
+			seen_objc[key] = {}
+		}
+
 		method := Method {
 			name = symbol.name,
 			// For typed values, check if it's a builtin type
@@ -101,6 +117,7 @@ append_method_completion :: proc(
 			symbol.pointers,
 			receiver,
 			remove_edit,
+			replace_range,
 			results,
 		)
 
@@ -126,7 +143,9 @@ append_method_completion :: proc(
 					results,
 					receiver,
 					remove_edit,
+					replace_range,
 					seen,
+					seen_objc,
 				)
 			}
 		}
@@ -141,6 +160,7 @@ collect_methods :: proc(
 	pointers: int,
 	receiver: string,
 	remove_edit: []TextEdit,
+	replace_range: common.Range,
 	results: ^[dynamic]CompletionResult,
 ) {
 	for k, v in indexer.index.collection.packages {
@@ -165,6 +185,7 @@ collect_methods :: proc(
 					pointers,
 					receiver,
 					remove_edit,
+					replace_range,
 					results,
 				)
 			case SymbolProcedureGroupValue:
@@ -176,6 +197,7 @@ collect_methods :: proc(
 					pointers,
 					receiver,
 					remove_edit,
+					replace_range,
 					results,
 				)
 			}
@@ -192,24 +214,20 @@ add_proc_method_completion :: proc(
 	pointers: int,
 	receiver: string,
 	remove_edit: []TextEdit,
+	replace_range: common.Range,
 	results: ^[dynamic]CompletionResult,
 ) {
 	if len(value.arg_types) == 0 || value.arg_types[0].type == nil {
 		return
 	}
 
-	range, ok := get_range_from_selection_start_to_dot(position_context)
-	if !ok {
-		return
-	}
+	first_arg_pointers, receiver_ok := get_method_receiver_pointers(
+		ast_context,
+		value.arg_types[0].type,
+	)
+	if !receiver_ok do return
 
-	first_arg: Symbol
-	first_arg, ok = resolve_type_expression(ast_context, value.arg_types[0].type)
-	if !ok {
-		return
-	}
-
-	references, dereferences := compute_pointer_adjustments(first_arg.pointers, pointers)
+	references, dereferences := compute_pointer_adjustments(first_arg_pointers, pointers)
 
 	new_text := build_method_call_text(
 		ast_context,
@@ -217,7 +235,7 @@ add_proc_method_completion :: proc(
 		receiver,
 		references,
 		dereferences,
-		len(value.arg_types) > 1,
+		proc_total_arg_count(value) > 1,
 	)
 
 	item := CompletionItem {
@@ -225,7 +243,7 @@ add_proc_method_completion :: proc(
 		kind = symbol_type_to_completion_kind(symbol.type),
 		detail = get_short_signature(ast_context, symbol^),
 		additionalTextEdits = remove_edit,
-		textEdit = TextEdit{newText = new_text, range = {start = range.end, end = range.end}},
+		textEdit = TextEdit{newText = new_text, range = replace_range},
 		insertTextFormat = .Snippet,
 		InsertTextMode = .adjustIndentation,
 		documentation = construct_symbol_docs(symbol^),
@@ -243,6 +261,7 @@ add_proc_group_method_completion :: proc(
 	pointers: int,
 	receiver: string,
 	remove_edit: []TextEdit,
+	replace_range: common.Range,
 	results: ^[dynamic]CompletionResult,
 ) {
 	proc_group, is_group := value.group.derived.(^ast.Proc_Group)
@@ -250,14 +269,8 @@ add_proc_group_method_completion :: proc(
 		return
 	}
 
-	range, ok := get_range_from_selection_start_to_dot(position_context)
-	if !ok {
-		return
-	}
-
 	// Get first member to determine pointer adjustments
-	first_member: Symbol
-	first_member, ok = resolve_type_expression(ast_context, proc_group.args[0])
+	first_member, ok := resolve_type_expression(ast_context, proc_group.args[0])
 	if !ok {
 		return
 	}
@@ -267,13 +280,13 @@ add_proc_group_method_completion :: proc(
 		return
 	}
 
-	first_arg: Symbol
-	first_arg, ok = resolve_type_expression(ast_context, member_proc.arg_types[0].type)
-	if !ok {
-		return
-	}
+	first_arg_pointers, receiver_ok := get_method_receiver_pointers(
+		ast_context,
+		member_proc.arg_types[0].type,
+	)
+	if !receiver_ok do return
 
-	references, dereferences := compute_pointer_adjustments(first_arg.pointers, pointers)
+	references, dereferences := compute_pointer_adjustments(first_arg_pointers, pointers)
 
 	// Check if any member of the proc group has additional arguments beyond the receiver
 	has_additional_args := false
@@ -284,7 +297,7 @@ add_proc_group_method_completion :: proc(
 			continue
 		}
 		if proc_val, is_proc_val := member.value.(SymbolProcedureValue); is_proc_val {
-			if len(proc_val.arg_types) > 1 {
+			if proc_total_arg_count(proc_val) > 1 {
 				has_additional_args = true
 				break
 			}
@@ -298,13 +311,27 @@ add_proc_group_method_completion :: proc(
 		kind = symbol_type_to_completion_kind(symbol.type),
 		detail = get_short_signature(ast_context, symbol^),
 		additionalTextEdits = remove_edit,
-		textEdit = TextEdit{newText = new_text, range = {start = range.end, end = range.end}},
+		textEdit = TextEdit{newText = new_text, range = replace_range},
 		insertTextFormat = .Snippet,
 		InsertTextMode = .adjustIndentation,
 		documentation = construct_symbol_docs(symbol^),
 	}
 
 	append(results, CompletionResult{completion_item = item})
+}
+
+@(private = "file")
+get_method_receiver_pointers :: proc(ast_context: ^AstContext, expr: ^ast.Expr) -> (int, bool) {
+	// Fake-method completion only needs pointer depth. Avoid expanding the same
+	// receiver type for every method (hundreds on Objective-C classes).
+	if _, pointers, ok := unwrap_pointer_ident(expr); ok {
+		return pointers, true
+	}
+
+	if symbol, ok := resolve_type_expression(ast_context, expr); ok {
+		return symbol.pointers, true
+	}
+	return 0, false
 }
 
 @(private = "file")
@@ -341,7 +368,9 @@ build_method_call_text :: proc(
 ) -> string {
 	new_text: string
 
-	if symbol.pkg != ast_context.document_package {
+	// `$builtin` is not a valid package name,
+	// and `path.base` will return an empty string.
+	if symbol.pkg != ast_context.document_package && symbol.pkg != "$builtin" {
 		new_text = fmt.tprintf(
 			"%v.%v",
 			path.base(get_symbol_pkg_name(ast_context, symbol), false, ast_context.allocator),

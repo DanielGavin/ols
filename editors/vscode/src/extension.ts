@@ -27,7 +27,24 @@ import { watchOlsConfigFile } from './watch';
 
 const onDidChange: vscode.EventEmitter<void> = new vscode.EventEmitter<void>();
 
+/** How long to wait between two nightly update checks. */
+const updateCheckInterval = 60 * 60 * 1000;
+
 const JSON5 = require('json5')
+
+export const OLS_CONFIG_JSON_NAME  = "ols.json";
+export const OLS_CONFIG_JSONC_NAME = "ols.jsonc";
+
+async function findOlsConfigFiles(folder: string): Promise<string[]> {
+	const files: string[] = [];
+	for (const name of [OLS_CONFIG_JSON_NAME, OLS_CONFIG_JSONC_NAME]) {
+		const file = path.join(folder, name);
+		if (await fs.access(file, constants.F_OK).then(() => true, () => false)) {
+			files.push(file);
+		}
+	}
+	return files;
+}
 
 const defaultConfig = JSON.stringify(
 	{
@@ -63,7 +80,9 @@ export async function activate(context: vscode.ExtensionContext) {
 		throw new Error(message);
 	});
 
-	checkForUpdates(config, state, false)
+	if (shouldCheckForUpdates(config, state)) {
+		checkForUpdates(config, state, false);
+	}
 
 
 	const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
@@ -123,15 +142,13 @@ export async function activate(context: vscode.ExtensionContext) {
 	ctx.registerCommand("runDebugTest", runDebugTest);
 	ctx.registerCommand("runTest", runTest);
 
-	const projectConfigPath = path.join(workspaceFolder.uri.fsPath, "ols.json");
-	const userConfigPath = path.join(path.dirname(serverPath), "ols.json");
+	const projectConfigFolder = workspaceFolder.uri.fsPath;
+	const userConfigFolder = path.dirname(serverPath);
+	const projectConfigFiles = await findOlsConfigFiles(projectConfigFolder);
+	const userConfigFiles = await findOlsConfigFiles(userConfigFolder);
 
-	fs.access(projectConfigPath, constants.F_OK).catch(async (_e1) => {
-		fs.access(userConfigPath, constants.F_OK).catch(async (_e2) => {
-			if (!config.askCreateOLS) {
-				return;
-			}
-
+	if (!projectConfigFiles.length && !userConfigFiles.length) {
+		if (config.askCreateOLS) {
 			const userResponse = await vscode.window.showInformationMessage(
 				"No ols config file found. Do you wish to create one?",
 				"Yes",
@@ -147,22 +164,19 @@ export async function activate(context: vscode.ExtensionContext) {
 				);
 				if (clarification == "This project") {
 					createOrEditProjectConfig();
-					parseOlsFile(config, projectConfigPath);
 				} else {
 					createOrEditUserConfig(serverPath);
-					parseOlsFile(config, userConfigPath);
 				}
 			} else if (userResponse === "Don't ask again") {
 				config.updateAskCreateOLS(false);
-				return;
 			}
-		})
-	});
+		}
+	}
 
 	// parse ols file first, so we can pass it to "isOdinInstalled"
 	// in order to check if the path to odin was defined in the ols file
 	try {
-		await parseOlsFile(config, projectConfigPath);
+		await parseOlsFiles(config, [userConfigFolder, projectConfigFolder]);
 	}
 	catch (error) {
 		log.error("Failed to parse ols configuration");
@@ -195,7 +209,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
 	client.start();
 
-	watchOlsConfigFile(ctx, projectConfigPath);
+	watchOlsConfigFile(ctx, [userConfigFolder, projectConfigFolder]);
 }
 
 async function bootstrap(config: Config, state: PersistentState): Promise<string> {
@@ -262,16 +276,17 @@ async function removeOldServers(config: Config, state: PersistentState): Promise
 
 export function createOrEditProjectConfig() {
 	const projectConfigPath = vscode.workspace.workspaceFolders![0].uri.fsPath;
-	openFileAndCreateIfNotExists("ols.json", projectConfigPath, defaultConfig);
+	openFileAndCreateIfNotExists(projectConfigPath, defaultConfig);
 }
 
 export function createOrEditUserConfig(serverPath: string) {
 	const userConfigPath = path.dirname(serverPath);
-	openFileAndCreateIfNotExists("ols.json", userConfigPath, defaultConfig);
+	openFileAndCreateIfNotExists(userConfigPath, defaultConfig);
 }
 
-function openFileAndCreateIfNotExists(file: string, folder: string, defaultContents: string) {
-	const filePath = path.join(folder, file);
+async function openFileAndCreateIfNotExists(folder: string, defaultContents: string) {
+	const files = await findOlsConfigFiles(folder);
+	const filePath = files[files.length - 1] ?? path.join(folder, OLS_CONFIG_JSON_NAME);
 	console.log(filePath);
 
 	vscode.workspace.openTextDocument(filePath).then(
@@ -286,23 +301,29 @@ function openFileAndCreateIfNotExists(file: string, folder: string, defaultConte
 
 }
 
-export async function parseOlsFile(config: Config, file: string) {
-	/*
-		We have to parse the collections that they have specificed through the json(This will be changed when odin gets it's own builder files)
-	*/
-	await fs.readFile(file).then(
-		(data) => {
-			const conf = JSON5.parse(data.toString());
-			config.collections = conf.collections;
-			if (conf.hasOwnProperty("odin_command")) {
-				config.odinCommand = conf.odin_command;
-			}
+export async function parseOlsFiles(config: Config, folders: string[]) {
+	const collections = new Map<string, any>();
+	config.odinCommand = null;
 
-		},
-		(error) => {
-			console.info("no ols.json found in workspace");
-		},
-	);
+	for (const folder of new Set(folders)) {
+		for (const file of await findOlsConfigFiles(folder)) {
+			try {
+				const data = await fs.readFile(file);
+				const conf = JSON5.parse(data.toString());
+				for (const collection of conf.collections ?? []) {
+					collections.delete(collection.name);
+					collections.set(collection.name, collection);
+				}
+				if (Object.prototype.hasOwnProperty.call(conf, "odin_command")) {
+					config.odinCommand = conf.odin_command;
+				}
+			} catch (error) {
+				log.error("Failed to parse ols configuration", file, error);
+			}
+		}
+	}
+
+	config.collections = Array.from(collections.values());
 }
 
 function serverPath(config: Config): string | null {
@@ -380,14 +401,38 @@ async function getServer(config: Config, state: PersistentState): Promise<string
 	return destExecutable
 }
 
+function shouldCheckForUpdates(config: Config, state: PersistentState): boolean {
+	if (serverPath(config)) {
+		return false;
+	}
+
+	if (!config.checkUpdatesOnStartup) {
+		return false;
+	}
+
+	const lastCheck = state.lastCheck;
+
+	if (lastCheck === undefined) {
+		return true;
+	}
+
+	const elapsed = Date.now() - lastCheck;
+
+	// a negative elapsed time means the clock moved backwards, in which case we check right away
+	return elapsed >= updateCheckInterval || elapsed < 0;
+}
+
 async function checkForUpdates(config: Config, state: PersistentState, required: boolean): Promise<void> {
 	const platform = getPlatform()
+
+	// record the attempt before making it, so a failing request doesn't get retried on every activation
+	await state.updateLastCheck(Date.now());
+
 	const release = await downloadWithRetryDialog(state, required, async () => {
 		return await fetchRelease("nightly", state.githubToken, config.httpProxy);
 	});
 
 	if (release === undefined || release.id === state.releaseId) {
-		await state.updateLastCheck(Date.now());
 		return;
 	}
 
@@ -433,14 +478,15 @@ async function checkForUpdates(config: Config, state: PersistentState, required:
 	}
 
 	const prevFolder = getDestFolder(config, state.releaseId);
-	const prevOlsConfig = `${prevFolder}/ols.json`;
-	if (await fs.stat(prevOlsConfig).then(() => true, () => false)) {
-		await fs.copyFile(prevOlsConfig, `${latestDestFolder}/ols.json`)
+	for (const name of [OLS_CONFIG_JSON_NAME, OLS_CONFIG_JSONC_NAME]) {
+		const prevOlsConfig = path.join(prevFolder, name);
+		if (await fs.stat(prevOlsConfig).then(() => true, () => false)) {
+			await fs.copyFile(prevOlsConfig, path.join(latestDestFolder, name));
+		}
 	}
 
 	await state.updateServerVersion(config.package.version);
 	await state.updateReleaseId(release.id);
-	await state.updateLastCheck(Date.now());
 	await vscode.commands.executeCommand("workbench.action.reloadWindow");
 
 	return;

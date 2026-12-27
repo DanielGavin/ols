@@ -571,6 +571,11 @@ resolve_generic_function_symbol :: proc(
 		return {}, false
 	}
 
+	old_current_package := ast_context.current_package
+	defer {
+		ast_context.current_package = old_current_package
+	}
+
 	spall.trace(#procedure, proc_symbol.name)
 
 	call_expr := ast_context.call
@@ -579,6 +584,12 @@ resolve_generic_function_symbol :: proc(
 	i := 0
 
 	call_args, _ := expand_call_args(ast_context, call_expr)
+	is_objc_block := proc_symbol.name == "objc_block" && is_objc_intrinsics_package(proc_symbol.pkg)
+	if is_objc_block && len(call_args) > 0 {
+		// objc_block's handler is syntactically last even though the intrinsic declaration
+		// places its polymorphic `invoke` parameter first.
+		call_args = call_args[len(call_args) - 1:]
+	}
 
 	i = 0
 	count_required_params := 0
@@ -630,7 +641,7 @@ resolve_generic_function_symbol :: proc(
 		find_and_replace_poly_type(v, &poly_map)
 	}
 
-	if count_required_params > len(call_args) || count_required_params == 0 || len(call_args) == 0 {
+	if (!is_objc_block && count_required_params > len(call_args)) || count_required_params == 0 || len(call_args) == 0 {
 		return {}, false
 	}
 
@@ -901,11 +912,16 @@ resolve_poly_struct :: proc(ast_context: ^AstContext, b: ^SymbolStructValueBuild
 		return visitor
 	}
 
+	recursion_map := make(map[rawptr]struct{}, 64, context.temp_allocator)
+
 	for type, i in b.types {
+		clear_map(&recursion_map)
+
 		data := Visit_Data {
 			poly_map             = poly_map,
 			symbol_value_builder = b,
 			i                    = i,
+			recursion_map        = recursion_map,
 		}
 
 		visitor := ast.Visitor {

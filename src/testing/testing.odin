@@ -1,7 +1,5 @@
 package ols_testing
 
-import "core:os"
-import "base:runtime"
 import "core:fmt"
 import "core:log"
 import "core:mem/virtual"
@@ -35,19 +33,24 @@ Source :: struct {
 	config:      common.Config,
 }
 
+@(thread_local)
+test_config: common.Config
+
 @(private)
 setup :: proc(src: ^Source) {
 	spall.thread_begin()
 
 	spall.trace(#procedure)
 
-	src.document = new(server.Document, context.temp_allocator)
+	src.document = new(server.Document)
 
 	src.document.client_owned = true
-	src.document.allocator = new(virtual.Arena, context.temp_allocator)
+	src.document.allocator = new(virtual.Arena)
+	src.document.symbol_cache_arena = new(virtual.Arena)
 	src.document.package_name = "test"
 
 	_ = virtual.arena_init_growing(src.document.allocator)
+	_ = virtual.arena_init_growing(src.document.symbol_cache_arena)
 
 	if len(src.main) > 0 {
 		src.files = slice.concatenate([][]File{{{"main.odin", src.main}}, src.files}, context.temp_allocator)
@@ -84,14 +87,19 @@ setup :: proc(src: ^Source) {
 		server.build_cache.pkg_aliases[collection] = aliases
 	}
 
-	server.setup_index(server.get_builtin_path())
+	builtin_path := server.get_builtin_path()
+	server.setup_index(builtin_path)
+	defer delete(builtin_path)
 
 	// Set the collection's config to the test's config to enable feature flags like enable_fake_method
-	server.indexer.index.collection.config = &src.config
+	test_config = src.config
+	server.indexer.index.collection.config = &test_config
 
 	server.document_setup(src.document)
 
-	server.document_refresh(src.document, &src.config, nil)
+	server.document_refresh(src.document, &test_config, nil)
+
+	context.allocator = virtual.arena_allocator(src.document.allocator)
 
 	if len(src.files) > 1 {
 		pkg := new(ast.Package, context.temp_allocator)
@@ -156,11 +164,31 @@ setup :: proc(src: ^Source) {
 
 @(private)
 teardown :: proc(src: ^Source) {
+
+	defer spall.thread_end()
+	spall.trace(#procedure)
+
 	server.free_index()
 	server.indexer.index = {}
 	server.build_cache.pkg_aliases = {}
+	test_config = {}
+
+	delete(src.config.collections)
+	delete(src.collections)
+	delete(src.document.package_name)
+	when ODIN_OS == .Windows {
+		// Only on Windows fullpath is allocated (replace_separators in document_setup); elsewhere it's an alias of uri.path
+		delete(src.document.fullpath)
+	}
+
 	virtual.arena_destroy(src.document.allocator)
-	spall.thread_end()
+	free(src.document.allocator)
+
+	virtual.arena_destroy(src.document.symbol_cache_arena)
+	free(src.document.symbol_cache_arena)
+
+	free(src.document)
+	src.document = nil
 }
 
 source_remove_cursor :: proc(src: ^Source) -> (cursor: common.Position) {
@@ -192,41 +220,15 @@ source_remove_cursor :: proc(src: ^Source) -> (cursor: common.Position) {
 	source^ = string(new_source)
 
 	// find cursor (line,col) position
-	last: u8
-	for j := 0; j < marker_pos; j += 1 {
-		ch := source[j]
-		defer last = ch
-
-		if last == '\r' || ch == '\n' {
-			cursor.line += 1
-			cursor.character = 0
-		} else {
-			cursor.character += 1
-		}
-	}
-
-	return
+	return common.get_relative_token_position(marker_pos, transmute([]u8)source^, 0)
 }
 
-expect_signature_labels :: proc(
+check_signature_help :: proc(
 	t: ^testing.T,
-	src: ^Source,
+	help: server.SignatureHelp,
 	expect_labels: []string,
 	expected_active_parameter := -1,
 ) {
-	spall.trace(#procedure)
-
-	cursor := source_remove_cursor(src)
-
-	setup(src)
-	defer teardown(src)
-
-	help, ok := server.get_signature_information(src.document, cursor, &src.config)
-
-	if !ok {
-		log.error("Failed get_signature_information")
-	}
-
 	if len(expect_labels) == 0 && len(help.signatures) > 0 {
 		log.errorf("Expected empty signature label, but received %v", help.signatures)
 	}
@@ -258,13 +260,83 @@ expect_signature_labels :: proc(
 	}
 }
 
+expect_signature_labels :: proc(
+	t: ^testing.T,
+	src: ^Source,
+	expect_labels: []string,
+	expected_active_parameter := -1,
+) {
+	spall.trace(#procedure)
+
+	cursor := source_remove_cursor(src)
+
+	setup(src)
+	defer teardown(src)
+
+	help, ok := server.get_signature_information(src.document, cursor, &test_config)
+
+	if !ok {
+		log.error("Failed get_signature_information")
+	}
+
+	check_signature_help(t, help, expect_labels, expected_active_parameter)
+}
+
+// Runs signature help across multiple requests, resetting the temp allocator
+// between them like the request loop does. This catches request data that
+// escapes into the document AST through the temp allocator.
+expect_signature_labels_across_requests :: proc(
+	t: ^testing.T,
+	src: ^Source,
+	expect_labels: []string,
+	expected_active_parameter := -1,
+) {
+	spall.trace(#procedure)
+
+	cursor := source_remove_cursor(src)
+
+	setup(src)
+	defer teardown(src)
+
+	old_temp_allocator := context.temp_allocator
+	arena := new(virtual.Arena)
+	defer {
+		context.temp_allocator = old_temp_allocator
+		virtual.arena_destroy(arena)
+		free(arena)
+	}
+	_ = virtual.arena_init_growing(arena)
+	context.temp_allocator = virtual.arena_allocator(arena)
+
+	for request in 0 ..< 2 {
+		if request > 0 {
+			virtual.arena_free_all(arena)
+
+			// Clobber the freed temp memory to make stale pointers visible.
+			clobber := make([]u8, 4096, context.temp_allocator)
+			for &b in clobber {
+				b = 0xAA
+			}
+		}
+
+		help, ok := server.get_signature_information(src.document, cursor, &test_config)
+
+		if !ok {
+			log.error("Failed get_signature_information")
+		}
+
+		check_signature_help(t, help, expect_labels, expected_active_parameter)
+	}
+}
+
 expect_signature_parameter_position :: proc(t: ^testing.T, src: ^Source, position: int) {
 	cursor := source_remove_cursor(src)
 
 	setup(src)
 	defer teardown(src)
 
-	help, ok := server.get_signature_information(src.document, cursor, &src.config)
+	help, ok := server.get_signature_information(src.document, cursor, &test_config)
+	_ = ok
 
 	if help.activeParameter != position {
 		log.errorf("expected parameter position %v, but received %v", position, help.activeParameter)
@@ -289,7 +361,7 @@ expect_completion_labels :: proc(
 		triggerCharacter = trigger_character,
 	}
 
-	completion_list, ok := server.get_completion_list(src.document, cursor, completion_context, &src.config)
+	completion_list, ok := server.get_completion_list(src.document, cursor, completion_context, &test_config)
 
 	if !ok {
 		log.error("Failed get_completion_list")
@@ -344,6 +416,48 @@ expect_completion_labels :: proc(
 	}
 }
 
+// Checks that every expected label appears exactly once and in the given order.
+// Ivar tests use this to verify that fields appear before fake methods.
+expect_completion_label_order :: proc(
+	t: ^testing.T,
+	src: ^Source,
+	trigger_character: string,
+	expect_labels: []string,
+) {
+	spall.trace(#procedure)
+
+	cursor := source_remove_cursor(src)
+
+	setup(src)
+	defer teardown(src)
+
+	completion_context := server.CompletionContext {
+		triggerCharacter = trigger_character,
+	}
+	completion_list, ok := server.get_completion_list(src.document, cursor, completion_context, &test_config)
+	if !ok {
+		log.error("Failed get_completion_list")
+	}
+
+	previous_index := -1
+	for label in expect_labels {
+		index := -1
+		count := 0
+		for completion, i in completion_list.items {
+			if completion.label == label {
+				index = i
+				count += 1
+			}
+		}
+		if count != 1 {
+			log.errorf("Expected one completion labeled %q, received %v", label, count)
+		} else if index <= previous_index {
+			log.errorf("Expected completion labels in order %v, received %v", expect_labels, completion_list.items)
+		}
+		previous_index = index
+	}
+}
+
 expect_completion_docs :: proc(
 	t: ^testing.T,
 	src: ^Source,
@@ -374,7 +488,7 @@ expect_completion_docs :: proc(
 		triggerCharacter = trigger_character,
 	}
 
-	completion_list, ok := server.get_completion_list(src.document, cursor, completion_context, &src.config)
+	completion_list, ok := server.get_completion_list(src.document, cursor, completion_context, &test_config)
 
 	if !ok {
 		log.error("Failed get_completion_list")
@@ -426,7 +540,7 @@ expect_completion_insert_text :: proc(
 		triggerCharacter = trigger_character,
 	}
 
-	completion_list, ok := server.get_completion_list(src.document, cursor, completion_context, &src.config)
+	completion_list, ok := server.get_completion_list(src.document, cursor, completion_context, &test_config)
 
 	if !ok {
 		log.error("Failed get_completion_list")
@@ -472,7 +586,7 @@ expect_completion_edit_text :: proc(
 		triggerCharacter = trigger_character,
 	}
 
-	completion_list, ok := server.get_completion_list(src.document, cursor, completion_context, &src.config)
+	completion_list, ok := server.get_completion_list(src.document, cursor, completion_context, &test_config)
 
 	if !ok {
 		log.error("Failed get_completion_list")
@@ -502,6 +616,41 @@ expect_completion_edit_text :: proc(
 	}
 }
 
+expect_completion_edits :: proc(
+	t: ^testing.T,
+	src: ^Source,
+	trigger_character: string,
+	label: string,
+	expected_edit: server.CompletionTextEdit,
+	expected_additional_edits: []server.TextEdit = nil,
+) {
+	cursor := source_remove_cursor(src)
+
+	setup(src)
+	defer teardown(src)
+
+	completion_context := server.CompletionContext {
+		triggerCharacter = trigger_character,
+	}
+
+	completion_list, ok := server.get_completion_list(src.document, cursor, completion_context, &test_config)
+	if !ok {
+		log.error("Failed get_completion_list")
+		return
+	}
+
+	for completion in completion_list.items {
+		if completion.label != label do continue
+
+		testing.expect_value(t, completion.textEdit, expected_edit)
+		additional_edits := completion.additionalTextEdits.([]server.TextEdit) or_else nil
+		testing.expect(t, slice.equal(additional_edits, expected_additional_edits))
+		return
+	}
+
+	testing.expectf(t, false, "Expected completion label '%v' not found in %v", label, completion_list.items)
+}
+
 expect_hover :: proc(t: ^testing.T, src: ^Source, expect_hover_string: string) {
 	spall.trace(#procedure)
 
@@ -510,7 +659,7 @@ expect_hover :: proc(t: ^testing.T, src: ^Source, expect_hover_string: string) {
 	setup(src)
 	defer teardown(src)
 
-	hover, valid, ok := server.get_hover_information(src.document, cursor)
+	hover, valid, ok := server.get_hover_information(src.document, cursor, &test_config)
 
 	if !ok {
 		log.error(t, "Failed get_hover_information")
@@ -530,6 +679,26 @@ expect_hover :: proc(t: ^testing.T, src: ^Source, expect_hover_string: string) {
 	}
 }
 
+expect_hover_contains :: proc(t: ^testing.T, src: ^Source, expect_substring: string) {
+	spall.trace(#procedure)
+
+	cursor := source_remove_cursor(src)
+
+	setup(src)
+	defer teardown(src)
+
+	hover, valid, ok := server.get_hover_information(src.document, cursor, &test_config)
+
+	if !ok || !valid {
+		log.error(t, "Failed get_hover_information")
+		return
+	}
+
+	if !strings.contains(hover.contents.value, expect_substring) {
+		log.errorf("Expected hover to contain:\n%q, but received:\n%q", expect_substring, hover.contents.value)
+	}
+}
+
 expect_definition_locations :: proc(t: ^testing.T, src: ^Source, expect_locations: []common.Location) {
 	spall.trace(#procedure)
 
@@ -538,7 +707,7 @@ expect_definition_locations :: proc(t: ^testing.T, src: ^Source, expect_location
 	setup(src)
 	defer teardown(src)
 
-	locations, ok := server.get_definition_location(src.document, cursor, &src.config)
+	locations, ok := server.get_definition_location(src.document, cursor, &test_config)
 	if !ok && len(expect_locations) > 0 {
 		log.error("No definitions found.")
 		return
@@ -727,7 +896,8 @@ expect_action :: proc(t: ^testing.T, src: ^Source, expect_action_names: []string
 	defer teardown(src)
 
 	input_range := common.Range{cursor, cursor}
-	actions, ok := server.get_code_actions(src.document, ctx, input_range, &src.config)
+	actions, ok := server.get_code_actions(src.document, ctx, input_range, &test_config)
+	defer delete(actions)
 	if !ok {
 		log.error("Failed to find actions")
 	}
@@ -762,7 +932,8 @@ expect_action_with_edit :: proc(t: ^testing.T, src: ^Source, action_name: string
 	defer teardown(src)
 
 	input_range := common.Range{cursor, cursor}
-	actions, ok := server.get_code_actions(src.document, {}, input_range, &src.config)
+	actions, ok := server.get_code_actions(src.document, {}, input_range, &test_config)
+	defer delete(actions)
 	if !ok {
 		log.error("Failed to find actions")
 		return
@@ -814,7 +985,8 @@ expect_action_applied :: proc(
 	defer teardown(src)
 
 	input_range := common.Range{cursor, cursor}
-	actions, ok := server.get_code_actions(src.document, ctx, input_range, &src.config)
+	actions, ok := server.get_code_actions(src.document, ctx, input_range, &test_config)
+	defer delete(actions)
 	if !ok {
 		log.error("Failed to find actions")
 		return
@@ -923,7 +1095,7 @@ expect_semantic_tokens :: proc(t: ^testing.T, src: ^Source, expected: []server.S
 
 
 	resolve_flag: server.ResolveReferenceFlag
-	symbols_and_nodes := server.resolve_entire_file(src.document, resolve_flag, context.temp_allocator)
+	symbols_and_nodes := server.resolve_entire_file(src.document)
 
 	range := common.Range {
 		end = {line = 9000000},
@@ -961,6 +1133,29 @@ expect_semantic_tokens :: proc(t: ^testing.T, src: ^Source, expected: []server.S
 	}
 }
 
+resolution_cancel_checks: int
+
+@(private)
+cancel_resolution_after_start :: proc() -> bool {
+	resolution_cancel_checks += 1
+	return resolution_cancel_checks > 1
+}
+
+expect_file_resolution_cancelled :: proc(t: ^testing.T, src: ^Source) {
+	setup(src)
+	defer teardown(src)
+
+	resolution_cancel_checks = 0
+	_, completed := server.resolve_entire_file_cancellable(
+		src.document,
+		cancel_resolution_after_start,
+	)
+	_, cached := src.document.symbols.?
+
+	testing.expectf(t, !completed, "Expected file resolution to be cancelled")
+	testing.expectf(t, !cached, "Cancelled file resolution must not cache partial symbols")
+}
+
 expect_inlay_hints :: proc(t: ^testing.T, src: ^Source) {
 	spall.trace(#procedure)
 
@@ -980,9 +1175,13 @@ expect_inlay_hints :: proc(t: ^testing.T, src: ^Source) {
 					hint_str := src.main[last:i]
 					last = i + len(HINT_CLOSE)
 					i = last - 1
+					hint_kind := server.InlayHintKind.Parameter
+					if strings.has_prefix(hint_str, ": ") {
+						hint_kind = .Type
+					}
 					append(
 						&expected_hints,
-						server.InlayHint{position = {line, col}, label = hint_str, kind = .Parameter},
+						server.InlayHint{position = {line, col}, label = hint_str, kind = hint_kind},
 					)
 				}
 			} else {
@@ -1013,12 +1212,12 @@ expect_inlay_hints :: proc(t: ^testing.T, src: ^Source) {
 	setup(src)
 	defer teardown(src)
 
-	symbols_and_nodes := server.resolve_entire_file(src.document, allocator = context.temp_allocator)
+	symbols_and_nodes := server.resolve_entire_file(src.document)
 
 	range := common.Range {
 		end = {line = 9000000},
 	} //should be enough
-	hints, hints_ok := server.get_inlay_hints(src.document, range, symbols_and_nodes, &src.config)
+	hints, hints_ok := server.get_inlay_hints(src.document, range, symbols_and_nodes, &test_config)
 	if !hints_ok {
 		log.error("Failed get_inlay_hints")
 		return

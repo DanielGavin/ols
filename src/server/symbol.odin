@@ -32,6 +32,7 @@ SymbolStructValue :: struct {
 	usings:            []int,
 	from_usings:       []int,
 	unexpanded_usings: []int,
+	objc_ivars:        []int,
 	poly:              ^ast.Field_List,
 	poly_names:        []string, // The resolved names for the poly fields
 	args:              []^ast.Expr, //The arguments in the call expression for poly
@@ -53,6 +54,15 @@ SymbolStructValue :: struct {
 symbol_struct_value_has_using :: proc(v: SymbolStructValue, index: int) -> bool {
 	for u in v.usings {
 		if u == index {
+			return true
+		}
+	}
+	return false
+}
+
+symbol_struct_value_has_objc_ivar :: proc(v: SymbolStructValue, index: int) -> bool {
+	for ivar in v.objc_ivars {
+		if ivar == index {
 			return true
 		}
 	}
@@ -100,6 +110,7 @@ SymbolEnumValue :: struct {
 	values:    []^ast.Expr,
 	base_type: ^ast.Expr,
 	ranges:    []common.Range,
+	uri:       string,
 	docs:      []^ast.Comment_Group,
 	comments:  []^ast.Comment_Group,
 }
@@ -136,6 +147,8 @@ SymbolSliceValue :: struct {
 SymbolBasicValue :: struct {
 	ident: ^ast.Ident,
 }
+
+SymbolLabelValue :: struct{}
 
 SymbolBitSetValue :: struct {
 	expr:       ^ast.Expr,
@@ -201,6 +214,7 @@ SymbolValue :: union {
 	SymbolMatrixValue,
 	SymbolBitFieldValue,
 	SymbolPolyTypeValue,
+	SymbolLabelValue,
 }
 
 SymbolFlag :: enum {
@@ -270,6 +284,7 @@ SymbolStructValueBuilder :: struct {
 	usings:            [dynamic]int,
 	from_usings:       [dynamic]int,
 	unexpanded_usings: [dynamic]int,
+	objc_ivars:        [dynamic]int,
 	poly:              ^ast.Field_List,
 	poly_names:        [dynamic]string,
 	where_clauses:     [dynamic]^ast.Expr,
@@ -296,6 +311,7 @@ symbol_struct_value_builder_make_none :: proc(allocator := context.allocator) ->
 		usings = make([dynamic]int, allocator),
 		from_usings = make([dynamic]int, allocator),
 		unexpanded_usings = make([dynamic]int, allocator),
+		objc_ivars = make([dynamic]int, allocator),
 		poly_names = make([dynamic]string, allocator),
 		backing_types = make(map[int]^ast.Expr, allocator),
 		bit_sizes = make(map[int]^ast.Expr, allocator),
@@ -318,6 +334,7 @@ symbol_struct_value_builder_make_symbol :: proc(
 		usings = make([dynamic]int, allocator),
 		from_usings = make([dynamic]int, allocator),
 		unexpanded_usings = make([dynamic]int, allocator),
+		objc_ivars = make([dynamic]int, allocator),
 		poly_names = make([dynamic]string, allocator),
 		backing_types = make(map[int]^ast.Expr, allocator),
 		bit_sizes = make(map[int]^ast.Expr, allocator),
@@ -341,6 +358,7 @@ symbol_struct_value_builder_make_symbol_symbol_struct_value :: proc(
 		usings = slice.to_dynamic(v.usings, allocator),
 		from_usings = slice.to_dynamic(v.from_usings, allocator),
 		unexpanded_usings = slice.to_dynamic(v.unexpanded_usings, allocator),
+		objc_ivars = slice.to_dynamic(v.objc_ivars, allocator),
 		poly_names = slice.to_dynamic(v.poly_names, allocator),
 		backing_types = v.backing_types,
 		bit_sizes = v.bit_sizes,
@@ -375,6 +393,7 @@ to_symbol_struct_value :: proc(b: SymbolStructValueBuilder) -> SymbolStructValue
 		usings = b.usings[:],
 		from_usings = b.from_usings[:],
 		unexpanded_usings = b.unexpanded_usings[:],
+		objc_ivars = b.objc_ivars[:],
 		poly = b.poly,
 		poly_names = b.poly_names[:],
 		backing_types = b.backing_types,
@@ -395,9 +414,6 @@ write_struct_type :: proc(
 	base_using_index: int,
 ) {
 	b.poly = v.poly_params
-	// We clone this so we don't override docs and comments with temp allocated docs and comments
-	v := cast(^ast.Struct_Type)clone_node(v, ast_context.allocator, nil)
-	construct_struct_field_docs(ast_context.file, v, ast_context.allocator)
 	for field in v.fields.list {
 		for n in field.names {
 			if identifier, ok := n.derived.(^ast.Ident); ok && field.type != nil {
@@ -497,6 +513,9 @@ write_symbol_struct_value :: proc(
 	for u in v.unexpanded_usings {
 		append(&b.unexpanded_usings, u + base_index)
 	}
+	for ivar in v.objc_ivars {
+		append(&b.objc_ivars, ivar + base_index)
+	}
 	for k, value in v.backing_types {
 		b.backing_types[k + base_index] = value
 	}
@@ -567,12 +586,13 @@ expand_usings :: proc(ast_context: ^AstContext, b: ^SymbolStructValueBuilder) {
 			derived = ptr.elem.derived
 		}
 
-		if ident, ok := derived.(^ast.Ident); ok {
-			if v, ok := struct_type_from_identifier(ast_context, ident^); ok {
+		#partial switch n in derived {
+		case ^ast.Ident:
+			if v, ok := struct_type_from_identifier(ast_context, n^); ok {
 				write_struct_type(ast_context, b, v, {}, u)
 			} else {
 				clear(&ast_context.recursion_map)
-				if symbol, ok := resolve_type_identifier(ast_context, ident^); ok {
+				if symbol, ok := resolve_type_identifier(ast_context, n^); ok {
 					if v, ok := symbol.value.(SymbolStructValue); ok {
 						write_symbol_struct_value(ast_context, b, v, u)
 					} else if v, ok := symbol.value.(SymbolBitFieldValue); ok {
@@ -580,24 +600,121 @@ expand_usings :: proc(ast_context: ^AstContext, b: ^SymbolStructValueBuilder) {
 					}
 				}
 			}
-		} else if selector, ok := derived.(^ast.Selector_Expr); ok {
-			if symbol, ok := resolve_selector_expression(ast_context, selector); ok {
+		case ^ast.Selector_Expr:
+			if symbol, ok := resolve_selector_expression(ast_context, n); ok {
 				if v, ok := symbol.value.(SymbolStructValue); ok {
 					write_symbol_struct_value(ast_context, b, v, u)
 				} else if v, ok := symbol.value.(SymbolBitFieldValue); ok {
 					write_symbol_bitfield_value(ast_context, b, v, u)
 				}
 			}
-		} else if v, ok := derived.(^ast.Struct_Type); ok {
-			write_struct_type(ast_context, b, v, {}, u)
-		} else if v, ok := derived.(^ast.Bit_Field_Type); ok {
+		case ^ast.Struct_Type:
+			write_struct_type(ast_context, b, n, {}, u)
+		case ^ast.Bit_Field_Type:
 			if symbol, ok := resolve_type_expression(ast_context, field_expr); ok {
 				if v, ok := symbol.value.(SymbolBitFieldValue); ok {
 					write_symbol_bitfield_value(ast_context, b, v, u)
 				}
 			}
+		case ^ast.Call_Expr:
+			if symbol, ok := resolve_type_expression(ast_context, n); ok {
+				if v, ok := symbol.value.(SymbolStructValue); ok {
+					write_symbol_struct_value(ast_context, b, v, u)
+				}
+			}
 		}
 		delete_key(&ast_context.recursion_map, b.types[u])
+	}
+}
+
+ObjcStructKey :: struct {
+	pkg:  string,
+	name: string,
+}
+
+get_objc_struct_reference :: proc(expr: ^ast.Expr, default_pkg: string) -> (name, pkg: string, ok: bool) {
+	if expr == nil {
+		return
+	}
+
+	#partial switch value in expr.derived {
+	case ^ast.Ident:
+		return value.name, default_pkg, true
+	case ^ast.Selector_Expr:
+		base, base_ok := value.expr.derived.(^ast.Ident)
+		if base_ok && value.field != nil {
+			return value.field.name, base.name, true
+		}
+	case ^ast.Paren_Expr:
+		return get_objc_struct_reference(value.expr, default_pkg)
+	case ^ast.Helper_Type:
+		return get_objc_struct_reference(value.type, default_pkg)
+	}
+	return
+}
+
+// Add storage fields child-first so the nearest ivar wins a name conflict.
+// Mark their field indexes for completion ranking and source-file lookup.
+append_objc_ivars :: proc(
+	ast_context: ^AstContext,
+	b: ^SymbolStructValueBuilder,
+	name: string,
+	objc_struct: ObjcStruct,
+	visited: ^map[ObjcStructKey]struct{},
+) {
+	key := ObjcStructKey{pkg = objc_struct.pkg, name = name}
+	if key in visited^ {
+		return
+	}
+	visited^[key] = {}
+
+	if objc_struct.ivar != nil {
+		if ivar_symbol, ok := resolve_type_expression(ast_context, objc_struct.ivar); ok {
+			if ivar, ok := ivar_symbol.value.(SymbolStructValue); ok {
+				_ivar_field: for ivar_name, i in ivar.names {
+					if ivar_name == "_" {
+						continue
+					}
+					for existing_name in b.names {
+						if existing_name == ivar_name {
+							continue _ivar_field
+						}
+					}
+
+					append(&b.objc_ivars, len(b.names))
+					append(&b.names, ivar_name)
+					append(&b.types, ivar.types[i])
+					append(&b.ranges, ivar.ranges[i])
+					append(&b.docs, ivar.docs[i])
+					append(&b.comments, ivar.comments[i])
+					append(&b.from_usings, -1)
+				}
+			}
+		}
+	}
+
+	if objc_struct.superclass != nil {
+		if superclass_name, superclass_pkg, ok := get_objc_struct_reference(
+			objc_struct.superclass,
+			objc_struct.pkg,
+		); ok {
+			if pkg, ok := indexer.index.collection.packages[superclass_pkg]; ok {
+				if parent, ok := pkg.objc_structs[superclass_name]; ok {
+					append_objc_ivars(ast_context, b, superclass_name, parent, visited)
+					return
+				}
+			}
+		}
+
+		// Preserve aliases and other uncommon superclass expressions without paying
+		// for full type resolution on ordinary qualified class references.
+		if superclass, ok := resolve_type_expression(ast_context, objc_struct.superclass); ok {
+			if pkg, ok := indexer.index.collection.packages[superclass.pkg]; ok {
+				if parent, ok := pkg.objc_structs[superclass.name]; ok {
+					append_objc_ivars(ast_context, b, superclass.name, parent, visited)
+				}
+			}
+		}
 	}
 }
 
@@ -607,14 +724,23 @@ expand_objc :: proc(ast_context: ^AstContext, b: ^SymbolStructValueBuilder) {
 		pkg := indexer.index.collection.packages[symbol.pkg]
 
 		if obj_struct, ok := pkg.objc_structs[symbol.name]; ok {
+			if obj_struct.ivar != nil || obj_struct.superclass != nil {
+				visited := make(map[ObjcStructKey]struct{}, context.temp_allocator)
+				append_objc_ivars(ast_context, b, symbol.name, obj_struct, &visited)
+			}
+
 			_objc_function: for function, i in obj_struct.functions {
-				base := new_type(ast.Ident, {}, {}, context.temp_allocator)
+				pos := tokenizer.Pos {
+					file = function.fullpath,
+				}
+
+				base := new_type(ast.Ident, pos, pos, context.temp_allocator)
 				base.name = obj_struct.pkg
 
-				field := new_type(ast.Ident, {}, {}, context.temp_allocator)
+				field := new_type(ast.Ident, pos, pos, context.temp_allocator)
 				field.name = function.physical_name
 
-				selector := new_type(ast.Selector_Expr, {}, {}, context.temp_allocator)
+				selector := new_type(ast.Selector_Expr, pos, pos, context.temp_allocator)
 
 				selector.field = field
 				selector.expr = base
@@ -729,6 +855,13 @@ free_symbol :: proc(symbol: Symbol, allocator: mem.Allocator) {
 		delete(symbol.doc, allocator)
 	}
 
+	if symbol.comment != "" {
+		delete(symbol.comment, allocator)
+	}
+
+	free_ast(symbol.type_expr, allocator)
+	free_ast(symbol.value_expr, allocator)
+
 	switch v in symbol.value {
 	case SymbolMatrixValue:
 		free_ast(v.expr, allocator)
@@ -739,24 +872,69 @@ free_symbol :: proc(symbol: Symbol, allocator: mem.Allocator) {
 	case SymbolProcedureValue:
 		free_ast(v.return_types, allocator)
 		free_ast(v.arg_types, allocator)
+		free_ast(v.attributes, allocator)
+		free_ast(v.where_clauses, allocator)
 	case SymbolStructValue:
 		delete(v.names, allocator)
 		delete(v.ranges, allocator)
 		free_ast(v.types, allocator)
+		delete(v.usings, allocator)
+		delete(v.from_usings, allocator)
+		delete(v.unexpanded_usings, allocator)
+		delete(v.objc_ivars, allocator)
+		for p in v.poly_names {
+			delete(p, allocator)
+		}
+		delete(v.poly_names, allocator)
+		free_ast(v.args, allocator)
+		free_ast(v.docs, allocator)
+		free_ast(v.comments, allocator)
+		free_ast(v.where_clauses, allocator)
+		free_ast(v.poly, allocator)
+		free_ast(v.align, allocator)
+		free_ast(v.min_field_align, allocator)
+		free_ast(v.max_field_align, allocator)
+		for _, e in v.backing_types {
+			free_ast(e, allocator)
+		}
+		delete(v.backing_types)
+		for _, e in v.bit_sizes {
+			free_ast(e, allocator)
+		}
+		delete(v.bit_sizes)
 	case SymbolGenericValue:
 		free_ast(v.expr, allocator)
+		delete(v.field_names, allocator)
+		delete(v.ranges, allocator)
 	case SymbolProcedureGroupValue:
 		free_ast(v.group, allocator)
 	case SymbolEnumValue:
+		for n in v.names {
+			delete(n, allocator)
+		}
 		delete(v.names, allocator)
 		delete(v.ranges, allocator)
+		free_ast(v.values, allocator)
+		free_ast(v.base_type, allocator)
+		free_ast(v.docs, allocator)
+		free_ast(v.comments, allocator)
 	case SymbolUnionValue:
 		free_ast(v.types, allocator)
+		free_ast(v.poly, allocator)
+		for p in v.poly_names {
+			delete(p, allocator)
+		}
+		delete(v.poly_names, allocator)
+		free_ast(v.docs, allocator)
+		free_ast(v.comments, allocator)
+		free_ast(v.align, allocator)
+		free_ast(v.where_clauses, allocator)
 	case SymbolBitSetValue:
 		free_ast(v.expr, allocator)
 		free_ast(v.underlying, allocator)
 	case SymbolDynamicArrayValue:
 		free_ast(v.expr, allocator)
+		free_ast(v.cap, allocator)
 	case SymbolFixedArrayValue:
 		free_ast(v.expr, allocator)
 		free_ast(v.len, allocator)
@@ -767,19 +945,25 @@ free_symbol :: proc(symbol: Symbol, allocator: mem.Allocator) {
 	case SymbolPolyTypeValue:
 		free_ast(v.ident, allocator)
 	case SymbolAggregateValue:
-		for symbol in v.symbols {
-			free_symbol(symbol, allocator)
+		for s in v.symbols {
+			free_symbol(s, allocator)
 		}
+		delete(v.symbols, allocator)
 	case SymbolMapValue:
 		free_ast(v.key, allocator)
 		free_ast(v.value, allocator)
 	case SymbolUntypedValue:
-		delete(v.tok.text)
+		// tok.text borrows parser / interned memory — do NOT free.
 	case SymbolPackageValue:
 	case SymbolBitFieldValue:
 		delete(v.names, allocator)
 		delete(v.ranges, allocator)
 		free_ast(v.types, allocator)
+		free_ast(v.docs, allocator)
+		free_ast(v.comments, allocator)
+		free_ast(v.bit_sizes, allocator)
+		free_ast(v.backing_type, allocator)
+	case SymbolLabelValue:
 	}
 }
 

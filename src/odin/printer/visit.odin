@@ -36,6 +36,13 @@ next_comment_group :: proc(p: ^Printer) {
 }
 
 @(private)
+skip_comments_before_position :: proc(p: ^Printer, pos: tokenizer.Pos) {
+	for comment_before_position(p, pos) {
+		next_comment_group(p)
+	}
+}
+
+@(private)
 text_token :: proc(p: ^Printer, token: tokenizer.Token) -> ^Document {
 	document, _ := visit_comments(p, token.pos)
 	return cons(document, text(token.text))
@@ -104,10 +111,10 @@ visit_comment :: proc(p: ^Printer, comment: tokenizer.Token) -> (int, ^Document)
 				delete_key(&p.comments_option, comment.pos.line)
 				return newlines_before_comment, cons_with_nopl(
 					document,
-					cons(text(p.indentation), line_suffix(comment.text)),
+					cons(text(p.indentation), line_suffix(comment.text, alignable = true)),
 				)
 			} else {
-				return newlines_before_comment, cons_with_nopl(document, line_suffix(comment.text))
+				return newlines_before_comment, cons_with_nopl(document, line_suffix(comment.text, alignable = true))
 			}
 		} else {
 			p.source_position = comment.pos
@@ -188,7 +195,14 @@ visit_disabled :: proc(p: ^Printer, node: ^ast.Node) -> ^Document {
 	p.source_position = node.end
 	p.source_position.line = disabled_info.end_line
 
-	document := cons(move, text(disabled_info.text))
+	// Attributes are part of the declaration but sit above the directive, so they fall outside
+	// `text` and outside ordinary visiting. Dropping them silently un-privatises a declaration.
+	prefix := empty()
+	if node_pos.offset < disabled_info.begin {
+		prefix = text(p.src[node_pos.offset:disabled_info.begin])
+	}
+
+	document := cons(move, prefix, text(disabled_info.text))
 
 	for comment_before_or_in_line(p, disabled_info.end_line + 1) {
 		// we need to handle the rest of the comment group
@@ -968,6 +982,10 @@ visit_stmt :: proc(
 
 		set_source_position(p, v.pos)
 
+		if p.config.align_constant_definitions {
+			compute_constant_alignment(p, v.stmts)
+		}
+
 		block := visit_block_stmts(p, v.stmts)
 
 		comment_end, _ := visit_comments(p, tokenizer.Pos{line = v.end.line, offset = v.end.offset})
@@ -1033,15 +1051,17 @@ visit_stmt :: proc(
 		set_source_position(p, v.body.end)
 
 		if v.else_stmt != nil {
-			if p.config.brace_style == .Allman ||
-			   p.config.brace_style == .Stroustrup ||
-			   (!p.config.convert_do && block_uses_do(v.body)) {
+			else_on_newline :=
+				p.config.brace_style == .Allman ||
+				p.config.brace_style == .Stroustrup ||
+				(!p.config.convert_do && block_uses_do(v.body))
+			if else_on_newline {
 				document = cons(document, newline(1))
 			}
 
 			set_source_position(p, v.else_stmt.pos)
 
-			if !p.config.convert_do && block_uses_do(v.body) {
+			if else_on_newline {
 				document = cons(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
 			} else {
 				document = cons_with_opl(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
@@ -1141,6 +1161,10 @@ visit_stmt :: proc(
 			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
 		}
 
+		if v.unroll_args != nil && len(v.unroll_args) > 0 {
+			document = visit_unroll_prefix(p, document, v.unroll_args)
+		}
+
 		for_document := text("for")
 
 		if v.init != nil {
@@ -1176,31 +1200,6 @@ visit_stmt :: proc(
 		if !p.config.convert_do {
 			document = enforce_fit_if_do(v.body, document)
 		}
-	case ^ast.Unroll_Range_Stmt:
-		if v.label != nil {
-			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
-		}
-
-		document = cons(document, text("#unroll"))
-		document = cons_with_nopl(document, text("for"))
-
-		document = cons_with_nopl(document, visit_expr(p, v.val0))
-
-		if v.val1 != nil {
-			document = cons(document, cons_with_opl(text(","), visit_expr(p, v.val1)))
-		}
-
-		document = cons_with_nopl(document, text("in"))
-
-		document = cons_with_nopl(document, visit_expr(p, v.expr))
-
-		set_source_position(p, v.body.pos)
-		document = cons_with_nopl(document, visit_stmt(p, v.body))
-		set_source_position(p, v.body.end)
-
-		if !p.config.convert_do {
-			document = enforce_fit_if_do(v.body, document)
-		}
 	case ^ast.Range_Stmt:
 		if v.label != nil {
 			document = cons(document, visit_expr(p, v.label), text(":"), break_with_space())
@@ -1208,6 +1207,10 @@ visit_stmt :: proc(
 
 		if v.reverse {
 			document = cons(document, text("#reverse"), break_with_no_newline())
+		}
+
+		if v.unroll {
+			document = visit_unroll_prefix(p, document, v.unroll_args)
 		}
 
 		range_document := text("for")
@@ -1254,10 +1257,9 @@ visit_stmt :: proc(
 				result = paren.expr
 			}
 
-			document = cons(text("return"), if_break("("), break_with(" "), visit_expr(p, result))
-
-			document = nest(document)
-			document = group(cons(document, if_break(" \\"), break_with(""), if_break(")")))
+			return_document := cons(text("return"), if_break("("), break_with(" "), visit_expr(p, result))
+			return_document = group(cons(nest(return_document), if_break(" \\"), break_with(""), if_break(")")))
+			document = cons(document, return_document)
 		} else {
 			document = cons(document, text("return"))
 
@@ -1284,13 +1286,27 @@ visit_stmt :: proc(
 		set_source_position(p, v.body.end)
 
 		if v.else_stmt != nil {
-			if p.config.brace_style == .Allman {
+			// A `do` body has no closing brace, so an `else` on the same line is not valid Odin.
+			// If_Stmt already does this.
+			else_on_newline :=
+				p.config.brace_style == .Allman ||
+				p.config.brace_style == .Stroustrup ||
+				(!p.config.convert_do && block_uses_do(v.body))
+			if else_on_newline {
 				document = cons(document, newline(1))
 			}
 
 			set_source_position(p, v.else_stmt.pos)
 
-			document = cons_with_nopl(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
+			if else_on_newline {
+				document = cons(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
+			} else {
+				document = cons_with_nopl(document, cons_with_nopl(text("else"), visit_stmt(p, v.else_stmt)))
+			}
+		}
+
+		if !p.config.convert_do {
+			document = enforce_fit_if_do(v.body, document)
 		}
 	case ^ast.Branch_Stmt:
 		document = cons(document, text(v.tok.text))
@@ -1403,6 +1419,17 @@ contains_do_in_expression :: proc(p: ^Printer, expr: ^ast.Expr) -> bool {
 }
 
 @(private)
+visit_unroll_prefix :: proc(p: ^Printer, document: ^Document, args: []^ast.Expr) -> ^Document {
+	document := document
+	document = cons(document, text("#unroll"))
+	if len(args) > 0 {
+		document = cons(document, text("("), visit_exprs(p, args, {}), text(")"))
+	}
+	document = cons(document, break_with_no_newline())
+	return document
+}
+
+@(private)
 visit_where_clauses :: proc(p: ^Printer, clauses: []^ast.Expr) -> ^Document {
 	if len(clauses) == 0 {
 		return empty()
@@ -1441,19 +1468,10 @@ visit_expr :: proc(
 	document := empty()
 
 	#partial switch v in expr.derived {
-	case ^ast.Inline_Asm_Expr:
-		document = cons(text_token(p, v.tok), text("("), visit_exprs(p, v.param_types, {.Add_Comma}), text(")"))
-		document = cons_with_opl(document, cons(text("-"), text(">")))
-		document = cons_with_opl(document, visit_expr(p, v.return_type))
-
-		document = cons(
-			document,
-			text("{"),
-			visit_expr(p, v.asm_string),
-			text(","),
-			visit_expr(p, v.constraints_string),
-			text("}"),
-		)
+	case ^ast.Asm_Template:
+		// TODO: new `asm` syntax support
+		document = text(p.src[v.pos.offset:v.end.offset])
+		skip_comments_before_position(p, v.end)
 	case ^ast.Undef:
 		document = text("---")
 	case ^ast.Auto_Cast:
@@ -1865,6 +1883,8 @@ visit_expr :: proc(
 
 		should_newline |= contains_comments_in_range(p, v.pos, v.end)
 
+		should_newline |= p.config.multiline_composite_literals && len(v.elems) > 0 && v.open.line != v.close.line
+
 		if should_newline {
 			document = cons_with_nopl(document, visit_begin_brace(p, v.pos, .Comp_Lit))
 			inner_document := empty()
@@ -2081,16 +2101,45 @@ visit_struct_field_list :: proc(p: ^Printer, list: ^ast.Field_List, options := L
 		return document
 	}
 
-	declaration_alignment := 0
-	if p.config.align_struct_declarations && .Enforce_Newline in options {
-		declaration_alignment = get_possible_field_declaration_alignment(list.list)
-	}
+	// Declaration alignment (align_struct_declarations) takes precedence: it pads before the colon,
+	// while field-type alignment pads after it.
+	align_declarations := p.config.align_struct_declarations
+	align_field_types := p.config.align_struct_fields && !align_declarations
+
+	multiline_alignment_enabled := .Enforce_Newline in options && (align_field_types || align_declarations)
+
+	section_name_width := 0
+	// section_end is exclusive. Reaching it starts the next alignment group.
+	section_end := 0
 
 	for field, i in list.list {
 		align := empty()
 		declaration_align := empty()
 
 		p.source_position = field.pos
+
+		// Initialize alignment for the first section and update it at each section boundary.
+		if multiline_alignment_enabled && i == section_end {
+			section_end = get_struct_field_alignment_section_end(p, list.list, i)
+			section_name_width = get_max_struct_field_name_width(list.list[i:section_end])
+		}
+
+		// A field is neither a Decl nor a Stmt, so it reaches neither place that consults
+		// disabled_lines and the region has to be emitted here. Its text already carries the
+		// source's indentation, hence escape_nest and the trim of the first line.
+		if info, disabled := p.disabled_lines[field.pos.line]; disabled && info.text != "" {
+			if p.disabled_until_line > field.pos.line {
+				continue // already emitted by an earlier iteration
+			}
+			p.disabled_until_line = info.end_line
+			p.source_position = field.end
+			p.source_position.line = info.end_line
+			document = cons(document, escape_nest(text(strings.trim_left(info.text, " \t"))))
+			if i != len(list.list) - 1 {
+				document = cons(document, newline(1))
+			}
+			continue
+		}
 
 		if i == 0 && .Enforce_Newline in options {
 			comment, ok := visit_comments(p, list.list[i].pos)
@@ -2108,49 +2157,21 @@ visit_struct_field_list :: proc(p: ^Printer, list: ^ast.Field_List, options := L
 			document = cons(document, text("#subtype"), break_with_no_newline())
 		}
 
+		if .Soa_Split in field.flags {
+			document = cons(document, text("#soa_split"), break_with_no_newline())
+		}
+
 		name_options := List_Options{.Add_Comma}
 
 		if (.Enforce_Newline in options) {
-			// When align_struct_declarations is active, it handles the visual
-			if p.config.align_struct_fields && !p.config.align_struct_declarations {
-				alignment := get_possible_field_alignment(list.list)
-
-				if alignment > 0 {
-					length := 0
-					for name in field.names {
-						length += get_node_length(name)
-					}
-					if len(field.names) > 1 {
-						length += 2 * (len(field.names) - 1)
-					}
-					if .Using in field.flags {
-						length += 6
-					}
-					if .Subtype in field.flags {
-						length += 9
-					}
-					align = repeat_space(alignment - length)
-				}
+			if align_field_types && section_name_width > 0 {
+				align = repeat_space(section_name_width - get_struct_field_name_width(field))
 			}
 
-			if p.config.align_struct_declarations && declaration_alignment > 0 {
-				name_length := 0
-				for name in field.names {
-					name_length += get_node_length(name)
-				}
-				if len(field.names) > 1 {
-					name_length += 2 * (len(field.names) - 1)
-				}
-
-				if .Using in field.flags {
-					name_length += 6
-				}
-				if .Subtype in field.flags {
-					name_length += 9
-				}
-
-				if name_length > 0 && name_length < declaration_alignment {
-					declaration_align = repeat_space(declaration_alignment - name_length)
+			if align_declarations && section_name_width > 0 {
+				name_width := get_struct_field_name_width(field)
+				if name_width > 0 && name_width < section_name_width {
+					declaration_align = repeat_space(section_name_width - name_width)
 				}
 			}
 
@@ -2183,8 +2204,12 @@ visit_struct_field_list :: proc(p: ^Printer, list: ^ast.Field_List, options := L
 		}
 
 		if i != len(list.list) - 1 && .Enforce_Newline in options {
-			comment, _ := visit_comments(p, list.list[i + 1].pos)
-			document = cons(document, comment, newline(1))
+			if p.config.preserve_struct_blank_lines {
+				document = cons(document, move_line(p, list.list[i + 1].pos))
+			} else {
+				comment, _ := visit_comments(p, list.list[i + 1].pos)
+				document = cons(document, comment, newline(1))
+			}
 		} else {
 			comment, _ := visit_comments(p, list.end)
 			document = cons(document, comment)
@@ -2211,6 +2236,12 @@ visit_proc_tags :: proc(p: ^Printer, proc_tags: ast.Proc_Tags) -> ^Document {
 
 	if .Optional_Allocator_Error in proc_tags {
 		document = cons_with_opl(document, text("#optional_allocator_error"))
+	}
+	if .Type_Assert in proc_tags {
+		document = cons_with_opl(document, text("#type_assert"))
+	}
+	if .No_Type_Assert in proc_tags {
+		document = cons_with_opl(document, text("#no_type_assert"))
 	}
 
 	return group(cons_with_nopl(if_break("\\"), document))
@@ -2339,13 +2370,20 @@ visit_binary_expr :: proc(p: ^Printer, binary: ast.Binary_Expr, nested := false)
 		document = group(document)
 	}
 
-	document = cons_with_nopl(document, text(binary.op.text))
+	document = cons_with_nopl(document, text_token(p, binary.op))
 
 	if binary.right != nil {
+		contains_comments := contains_comments_in_range(p, binary.op.pos, binary.right.pos)
+		set_source_position(p, binary.op.pos)
+		comments, _ := visit_comments(p, binary.right.pos)
+		document = cons(document, comments)
 		if b, ok := binary.right.derived.(^ast.Binary_Expr); ok {
 			document = cons_with_opl(document, group(nest(visit_binary_expr(p, b^, true))))
 		} else {
 			document = cons_with_opl(document, group(nest(visit_expr(p, binary.right, .Binary_Expr))))
+		}
+		if contains_comments {
+			document = enforce_break(document)
 		}
 	}
 
@@ -2540,52 +2578,73 @@ get_node_length :: proc(node: ^ast.Node) -> int {
 }
 
 @(private)
-get_possible_field_alignment :: proc(fields: []^ast.Field) -> int {
-	longest_name := 0
+struct_fields_have_blank_line_between :: proc(previous, next: ^ast.Field) -> bool {
+	last_occupied_line := previous.end.line
 
-	for field in fields {
-		length := 0
-		for name in field.names {
-			length += get_node_length(name)
-		}
-
-		if len(field.names) > 1 {
-			length += 2 * (len(field.names) - 1)
-		}
-
-		if .Using in field.flags {
-			length += 6
-		}
-
-		longest_name = max(longest_name, length)
+	if previous.comment != nil {
+		last_occupied_line = max(last_occupied_line, previous.comment.end.line)
 	}
 
-	return longest_name
+	if next.docs != nil {
+		if next.docs.pos.line > last_occupied_line + 1 {
+			return true
+		}
+
+		last_occupied_line = max(last_occupied_line, next.docs.end.line)
+	}
+
+	return next.pos.line > last_occupied_line + 1
 }
 
 @(private)
-get_possible_field_declaration_alignment :: proc(fields: []^ast.Field) -> int {
+get_struct_field_alignment_section_end :: proc(p: ^Printer, fields: []^ast.Field, start: int) -> int {
+	if !p.config.preserve_struct_blank_lines {
+		return len(fields)
+	}
+
+	// With a zero limit, source blank lines are collapsed in the output. They must
+	// not reset alignment when there is no visible section break.
+	if p.config.newline_limit <= 0 {
+		return len(fields)
+	}
+
+	end := start + 1
+	for end < len(fields) && !struct_fields_have_blank_line_between(fields[end - 1], fields[end]) {
+		end += 1
+	}
+
+	return end
+}
+
+@(private)
+get_struct_field_name_width :: proc(field: ^ast.Field) -> int {
+	width := 0
+	for name, i in field.names {
+		width += get_node_length(name)
+		if i < len(field.names) - 1 {
+			width += 2 // ", "
+		}
+	}
+
+	if .Using in field.flags {
+		width += 6 // "using "
+	}
+	if .Subtype in field.flags {
+		width += 9 // "#subtype "
+	}
+	if .Soa_Split in field.flags {
+		width += 11 // "#soa_split "
+	}
+
+	return width
+}
+
+@(private)
+get_max_struct_field_name_width :: proc(fields: []^ast.Field) -> int {
 	longest_name := 0
 
 	for field in fields {
-		length := 0
-		for name in field.names {
-			length += get_node_length(name)
-		}
-
-		if len(field.names) > 1 {
-			length += 2 * (len(field.names) - 1)
-		}
-
-		if .Using in field.flags {
-			length += 6 // "using "
-		}
-
-		if .Subtype in field.flags {
-			length += 9 // "#subtype "
-		}
-
-		longest_name = max(longest_name, length)
+		longest_name = max(longest_name, get_struct_field_name_width(field))
 	}
 
 	return longest_name

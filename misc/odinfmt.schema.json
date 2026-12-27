@@ -1,5 +1,7 @@
 {
 	"$schema": "http://json-schema.org/draft-07/schema#",
+	"allowComments": true,
+	"allowTrailingCommas": true,
 	"type": "object",
 	"properties": {
 		"character_width": {
@@ -31,11 +33,6 @@
 			"type": "boolean",
 			"default": false,
 			"description": "Convert all do statements to brace blocks"
-		},
-		"exp_multiline_composite_literals": {
-			"type": "boolean",
-			"default": false,
-			"description": "Experimental: Composite literals that span multiple lines are not forcibly inlined"
 		},
 		"brace_style": {
 			"type": "string",
@@ -90,6 +87,21 @@
 			"type": "boolean",
 			"default": false,
 			"description": "Align the :: or : of consecutive constant declarations so they all start at the same column. Constants separated by a blank line form separate alignment groups. Constants with type annotations are aligned separately from those without."
+		},
+		"align_comments": {
+			"type": "boolean",
+			"default": false,
+			"description": "Align trailing line comments on consecutive lines so they all start at the same column"
+		},
+		"multiline_composite_literals": {
+			"type": "boolean",
+			"default": false,
+			"description": "Composite literals that span multiple lines are not forcibly inlined"
+		},
+		"preserve_struct_blank_lines": {
+			"type": "boolean",
+			"default": false,
+			"description": "Preserve blank lines between struct fields, up to newline_limit"
 		}
 	},
 	"required": []

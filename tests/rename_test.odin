@@ -322,3 +322,39 @@ ast_prepare_rename_struct_field_bit_set :: proc(t: ^testing.T) {
 	range := common.Range{start = {line = 8, character = 17}, end = {line = 8, character = 20}}
 	test.expect_prepare_rename_range(t, &source, range)
 }
+
+@(test)
+ast_prepare_rename_range_over_string_variable :: proc(t: ^testing.T) {
+	source := test.Source {
+		main     = `package test
+
+		main :: proc() {
+			s := "ABC"
+			for codepoint, index in s {
+				c := codep{*}oint
+			}
+		}
+		`,
+	}
+
+	range := common.Range{start = {line = 5, character = 9}, end = {line = 5, character = 18}}
+	test.expect_prepare_rename_range(t, &source, range)
+}
+
+@(test)
+ast_prepare_rename_range_over_string_index :: proc(t: ^testing.T) {
+	source := test.Source {
+		main     = `package test
+
+		main :: proc() {
+			s := "ABC"
+			for codepoint, index in s {
+				i := inde{*}x
+			}
+		}
+		`,
+	}
+
+	range := common.Range{start = {line = 5, character = 9}, end = {line = 5, character = 14}}
+	test.expect_prepare_rename_range(t, &source, range)
+}

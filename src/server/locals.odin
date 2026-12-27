@@ -16,6 +16,7 @@ DocumentLocal :: struct {
 	rhs:             ^ast.Expr,
 	type_expr:       ^ast.Expr,
 	value_expr:      ^ast.Expr,
+	initializer:     ^ast.Expr, // Keeps the original expression for Objc_Block hover and handler generation after rhs has been reduced to a type.
 	offset:          int,
 	resolved_global: bool, //Some locals have already been resolved and are now in global space
 	local_global:    bool, //Some locals act like globals, i.e. functions defined inside functions.
@@ -62,6 +63,7 @@ store_local :: proc(
 	value_expr: ^ast.Expr = nil,
 	docs: ^ast.Comment_Group = nil,
 	comment: ^ast.Comment_Group = nil,
+	initializer: ^ast.Expr = nil,
 ) {
 	local_group := get_local_group(ast_context)
 	local_stack := &local_group[name]
@@ -78,6 +80,7 @@ store_local :: proc(
 			rhs = rhs,
 			type_expr = type_expr,
 			value_expr = value_expr,
+			initializer = initializer,
 			offset = offset,
 			resolved_global = resolved_global,
 			local_global = local_global,
@@ -88,6 +91,16 @@ store_local :: proc(
 			comment = comment,
 		},
 	)
+}
+
+store_label :: proc(ast_context: ^AstContext, label: ^ast.Expr) {
+	if label == nil {
+		return
+	}
+
+	if ident, ok := label.derived.(^ast.Ident); ok {
+		ast_context.labels[ident.name] = ident
+	}
 }
 
 add_local_group :: proc(ast_context: ^AstContext) {
@@ -344,8 +357,22 @@ get_locals_value_decl :: proc(file: ast.File, value_decl: ast.Value_Decl, ast_co
 		return
 	}
 
+	is_static := false
+	for attribute in value_decl.attributes {
+		for elem in attribute.elems {
+			if ident, _, ok := unwrap_attr_elem(elem); ok && ident.name == "static" {
+				is_static = true
+				break
+			}
+		}
+		if is_static {
+			break
+		}
+	}
+
 	//We have two stages of getting locals: local non mutable and mutables, since they are treated differently in scopes by Odin.
-	if ast_context.non_mutable_only && value_decl.is_mutable {
+	// Static variables are mutable, but remain visible to nested procedures.
+	if ast_context.non_mutable_only && value_decl.is_mutable && !is_static {
 		return
 	}
 
@@ -388,6 +415,7 @@ get_locals_value_decl :: proc(file: ast.File, value_decl: ast.Value_Decl, ast_co
 				value_expr,
 				value_decl.docs,
 				value_decl.comment,
+				len(value_decl.values) > i ? value_decl.values[i] : nil,
 			)
 		}
 		return
@@ -409,7 +437,9 @@ get_locals_value_decl :: proc(file: ast.File, value_decl: ast.Value_Decl, ast_co
 	}
 
 	if len(results) == 0 {
-		return
+		for value in value_decl.values {
+			append(&results, value)
+		}
 	}
 
 	for name, i in value_decl.names {
@@ -452,6 +482,7 @@ get_locals_value_decl :: proc(file: ast.File, value_decl: ast.Value_Decl, ast_co
 			value_expr,
 			value_decl.docs,
 			value_decl.comment,
+			len(value_decl.values) > i ? value_decl.values[i] : nil,
 		)
 	}
 }
@@ -507,7 +538,8 @@ get_locals_stmt :: proc(
 		return
 	}
 
-	if stmt.pos.offset > document_position.position {
+	if stmt.pos.offset > document_position.position &&
+	   !position_in_node_or_label(stmt, document_position.position) {
 		return
 	}
 
@@ -515,19 +547,17 @@ get_locals_stmt :: proc(
 	case ^ast.Value_Decl:
 		get_locals_value_decl(file, v^, ast_context)
 	case ^ast.Type_Switch_Stmt:
-		get_locals_type_switch_stmt(file, v^, ast_context, document_position)
+		get_locals_type_switch_stmt(file, v, ast_context, document_position)
 	case ^ast.Switch_Stmt:
-		get_locals_switch_stmt(file, v^, ast_context, document_position)
+		get_locals_switch_stmt(file, v, ast_context, document_position)
 	case ^ast.For_Stmt:
-		get_locals_for_stmt(file, v^, ast_context, document_position)
-	case ^ast.Unroll_Range_Stmt:
-		get_locals_unroll_range_stmt(file, v^, ast_context, document_position)
+		get_locals_for_stmt(file, v, ast_context, document_position)
 	case ^ast.Range_Stmt:
-		get_locals_for_range_stmt(file, v^, ast_context, document_position)
+		get_locals_for_range_stmt(file, v, ast_context, document_position)
 	case ^ast.If_Stmt:
-		get_locals_if_stmt(file, v^, ast_context, document_position)
+		get_locals_if_stmt(file, v, ast_context, document_position)
 	case ^ast.Block_Stmt:
-		get_locals_block_stmt(file, v^, ast_context, document_position)
+		get_locals_block_stmt(file, v, ast_context, document_position)
 	case ^ast.Proc_Lit:
 		get_locals_stmt(file, v.body, ast_context, document_position)
 	case ^ast.Assign_Stmt:
@@ -540,7 +570,7 @@ get_locals_stmt :: proc(
 		when_expr_map := make_when_expr_map()
 		register_when_consts_from_globals(&when_expr_map, ast_context.globals)
 		if stmt, ok := get_when_block_stmt(v, when_expr_map); ok {
-			get_locals_block_stmt(file, stmt^, ast_context, document_position, true)
+			get_locals_block_stmt(file, stmt, ast_context, document_position, true)
 		}
 	case ^ast.Case_Clause:
 		get_locals_case_clause(file, v, ast_context, document_position)
@@ -569,7 +599,7 @@ get_locals_case_clause :: proc(
 
 get_locals_block_stmt :: proc(
 	file: ast.File,
-	block: ast.Block_Stmt,
+	block: ^ast.Block_Stmt,
 	ast_context: ^AstContext,
 	document_position: ^DocumentPositionContext,
 	skip_position_check := false,
@@ -593,6 +623,9 @@ get_locals_block_stmt :: proc(
 			}
 	   } <-- document_position.position
 	*/
+	if position_in_node_or_label(block, document_position.position) {
+		store_label(ast_context, block.label)
+	}
 
 	if !skip_position_check {
 		if ast_context.non_mutable_only {
@@ -704,10 +737,13 @@ get_locals_assign_stmt :: proc(file: ast.File, stmt: ast.Assign_Stmt, ast_contex
 
 get_locals_if_stmt :: proc(
 	file: ast.File,
-	stmt: ast.If_Stmt,
+	stmt: ^ast.If_Stmt,
 	ast_context: ^AstContext,
 	document_position: ^DocumentPositionContext,
 ) {
+	if position_in_node_or_label(stmt, document_position.position) {
+		store_label(ast_context, stmt.label)
+	}
 	if !(stmt.pos.offset <= document_position.position && document_position.position <= stmt.end.offset) {
 		return
 	}
@@ -719,10 +755,13 @@ get_locals_if_stmt :: proc(
 
 get_locals_for_range_stmt :: proc(
 	file: ast.File,
-	stmt: ast.Range_Stmt,
+	stmt: ^ast.Range_Stmt,
 	ast_context: ^AstContext,
 	document_position: ^DocumentPositionContext,
 ) {
+	if position_in_node_or_label(stmt, document_position.position) {
+		store_label(ast_context, stmt.label)
+	}
 	if !(stmt.pos.offset <= document_position.position && document_position.position <= stmt.end.offset) {
 		return
 	}
@@ -732,20 +771,6 @@ get_locals_for_range_stmt :: proc(
 	}
 
 	get_locals_range_vals(file, stmt.vals, stmt.expr, stmt.body, ast_context, document_position)
-}
-
-get_locals_unroll_range_stmt :: proc(
-	file: ast.File,
-	stmt: ast.Unroll_Range_Stmt,
-	ast_context: ^AstContext,
-	document_position: ^DocumentPositionContext,
-) {
-	if !(stmt.pos.offset <= document_position.position && document_position.position <= stmt.end.offset) {
-		return
-	}
-
-	vals: []^ast.Expr = {stmt.val0, stmt.val1} if stmt.val1 != nil else {stmt.val0}
-	get_locals_range_vals(file, vals, stmt.expr, stmt.body, ast_context, document_position)
 }
 
 get_locals_range_vals :: proc(
@@ -766,10 +791,16 @@ get_locals_range_vals :: proc(
 		if binary.op.kind == .Range_Half || binary.op.kind == .Range_Full {
 			if len(vals) >= 1 {
 				if ident, ok := unwrap_ident(vals[0]); ok {
+					type_expr: ^ast.Expr = make_int_ast(ast_context, ident.pos, ident.end)
+					if range_symbol, ok := resolve_type_expression(ast_context, expr); ok {
+						if _, ok := range_symbol.value.(SymbolUntypedValue); !ok {
+							type_expr = expr
+						}
+					}
 					store_local(
 						ast_context,
 						ident,
-						make_int_ast(ast_context, ident.pos, ident.end),
+						type_expr,
 						ident.pos.offset,
 						ident.name,
 						ast_context.non_mutable_only,
@@ -820,7 +851,7 @@ get_locals_range_vals :: proc(
 				}
 			}
 		case SymbolUntypedValue:
-			if len(vals) == 1 {
+			if len(vals) >= 1 {
 				if ident, ok := unwrap_ident(vals[0]); ok {
 					if v.type == .String {
 						store_local(
@@ -838,14 +869,50 @@ get_locals_range_vals :: proc(
 					}
 				}
 			}
+			if len(vals) >= 2 {
+				if ident, ok := unwrap_ident(vals[1]); ok {
+					if v.type == .String {
+						store_local(
+							ast_context,
+							ident,
+							make_int_ast(ast_context, ident.pos, ident.end),
+							ident.pos.offset,
+							ident.name,
+							ast_context.non_mutable_only,
+							false,
+							{.Mutable},
+							symbol.pkg,
+							false,
+						)
+					}
+				}
+			}
 		case SymbolBasicValue:
-			if len(vals) == 1 {
+			if len(vals) >= 1 {
 				if ident, ok := unwrap_ident(vals[0]); ok {
-					if v.ident.name == "string" {
+					if v.ident.name == "string" || v.ident.name == "string16" {
 						store_local(
 							ast_context,
 							ident,
 							make_rune_ast(ast_context, ident.pos, ident.end),
+							ident.pos.offset,
+							ident.name,
+							ast_context.non_mutable_only,
+							false,
+							{.Mutable},
+							symbol.pkg,
+							false,
+						)
+					}
+				}
+			}
+			if len(vals) >= 2 {
+				if ident, ok := unwrap_ident(vals[1]); ok {
+					if v.ident.name == "string" || v.ident.name == "string16" {
+						store_local(
+							ast_context,
+							ident,
+							make_int_ast(ast_context, ident.pos, ident.end),
 							ident.pos.offset,
 							ident.name,
 							ast_context.non_mutable_only,
@@ -947,49 +1014,28 @@ get_locals_range_vals :: proc(
 
 			if len(vals) >= 2 {
 				if ident, ok := unwrap_ident(vals[1]); ok {
+					pkg := symbol.pkg
+					rhs: ^ast.Expr = make_int_ast(ast_context, ident.pos, ident.end)
+
 					//Look for enumarated arrays
 					if len_symbol, ok := resolve_type_expression(ast_context, v.len); ok {
 						if _, is_enum := len_symbol.value.(SymbolEnumValue); is_enum {
-							store_local(
-								ast_context,
-								ident,
-								v.len,
-								ident.pos.offset,
-								ident.name,
-								ast_context.non_mutable_only,
-								false,
-								{.Mutable},
-								len_symbol.pkg,
-								false,
-							)
-						} else {
-							store_local(
-								ast_context,
-								ident,
-								v.len,
-								ident.pos.offset,
-								ident.name,
-								ast_context.non_mutable_only,
-								false,
-								{.Mutable},
-								len_symbol.pkg,
-								false,
-							)
+							pkg = len_symbol.pkg
+							rhs = v.len
 						}
-					} else {
-						store_local(
-							ast_context,
-							ident,
-							make_int_ast(ast_context, ident.pos, ident.end),
-							ident.pos.offset,
-							ident.name,
-							ast_context.non_mutable_only,
-							false,
-							{.Mutable},
-							symbol.pkg,
-							false,
-						)
 					}
+					store_local(
+						ast_context,
+						ident,
+						rhs,
+						ident.pos.offset,
+						ident.name,
+						ast_context.non_mutable_only,
+						false,
+						{.Mutable},
+						pkg,
+						false,
+					)
 				}
 			}
 		case SymbolSliceValue:
@@ -1099,10 +1145,14 @@ get_locals_range_vals :: proc(
 
 get_locals_for_stmt :: proc(
 	file: ast.File,
-	stmt: ast.For_Stmt,
+	stmt: ^ast.For_Stmt,
 	ast_context: ^AstContext,
 	document_position: ^DocumentPositionContext,
 ) {
+	if position_in_node_or_label(stmt, document_position.position) {
+		store_label(ast_context, stmt.label)
+	}
+
 	if !(stmt.pos.offset <= document_position.position && document_position.position <= stmt.end.offset) {
 		return
 	}
@@ -1113,10 +1163,13 @@ get_locals_for_stmt :: proc(
 
 get_locals_switch_stmt :: proc(
 	file: ast.File,
-	stmt: ast.Switch_Stmt,
+	stmt: ^ast.Switch_Stmt,
 	ast_context: ^AstContext,
 	document_position: ^DocumentPositionContext,
 ) {
+	if position_in_node_or_label(stmt, document_position.position) {
+		store_label(ast_context, stmt.label)
+	}
 	if !(stmt.pos.offset <= document_position.position && document_position.position <= stmt.end.offset) {
 		return
 	}
@@ -1127,10 +1180,13 @@ get_locals_switch_stmt :: proc(
 
 get_locals_type_switch_stmt :: proc(
 	file: ast.File,
-	stmt: ast.Type_Switch_Stmt,
+	stmt: ^ast.Type_Switch_Stmt,
 	ast_context: ^AstContext,
 	document_position: ^DocumentPositionContext,
 ) {
+	if position_in_node_or_label(stmt, document_position.position) {
+		store_label(ast_context, stmt.label)
+	}
 	if !(stmt.pos.offset <= document_position.position && document_position.position <= stmt.end.offset) {
 		return
 	}
@@ -1152,19 +1208,20 @@ get_locals_type_switch_stmt :: proc(
 				tag := stmt.tag.derived.(^ast.Assign_Stmt)
 
 				if len(tag.lhs) == 1 && len(cause.list) == 1 {
-					ident, _ := unwrap_ident(tag.lhs[0])
-					store_local(
-						ast_context,
-						ident,
-						cause.list[0],
-						ident.pos.offset,
-						ident.name,
-						ast_context.non_mutable_only,
-						false,
-						{.Mutable},
-						"",
-						false,
-					)
+					if ident, ok := unwrap_ident(tag.lhs[0]); ok {
+						store_local(
+							ast_context,
+							ident,
+							cause.list[0],
+							ident.pos.offset,
+							ident.name,
+							ast_context.non_mutable_only,
+							false,
+							{.Mutable},
+							"",
+							false,
+						)
+					}
 				}
 
 				for b in cause.body {
@@ -1188,6 +1245,7 @@ get_locals_proc_param_and_results :: proc(
 	}
 
 	if proc_lit.type != nil && proc_lit.type.params != nil {
+		get_locals_poly(file, proc_lit.type.params, ast_context)
 		for arg in proc_lit.type.params.list {
 			for name in arg.names {
 				flags: bit_set[LocalFlag] = {.Mutable}
@@ -1279,6 +1337,30 @@ get_locals_poly :: proc(file: ast.File, params: ^ast.Field_List, ast_context: ^A
 	if params == nil {
 		return
 	}
+
+	visit :: proc(visitor: ^ast.Visitor, node: ^ast.Node) -> ^ast.Visitor {
+		if node == nil {
+			return nil
+		}
+		if poly, ok := node.derived.(^ast.Poly_Type); ok && poly.type != nil {
+			ast_context := cast(^AstContext)visitor.data
+			store_local(
+				ast_context,
+				poly.type,
+				poly,
+				poly.type.pos.offset,
+				poly.type.name,
+				false,
+				false,
+				{.PolyType},
+				"",
+				false,
+			)
+		}
+		return visitor
+	}
+
+	visitor := ast.Visitor {data = ast_context, visit = visit}
 	for param in params.list {
 		if param == nil {
 			continue
@@ -1289,6 +1371,7 @@ get_locals_poly :: proc(file: ast.File, params: ^ast.Field_List, ast_context: ^A
 				store_local(ast_context, name, param.type, name.pos.offset, str, false, false, {.PolyType}, "", false)
 			}
 		}
+		ast.walk(&visitor, param.type)
 	}
 }
 

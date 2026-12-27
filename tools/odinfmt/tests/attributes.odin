@@ -8,6 +8,8 @@ main :: proc() {
 }
 
 procedure_no_bounds_check :: proc() where 1 == 1 #no_bounds_check {}
+procedure_type_assert :: proc() #type_assert {}
+procedure_no_type_assert :: proc() #no_type_assert {}
 
 // odinfmt: disable
 @(require_results)
