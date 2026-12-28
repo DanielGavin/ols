@@ -2179,6 +2179,8 @@ internal_resolve_type_expression :: proc(ast_context: ^AstContext, node: ^ast.Ex
 		}
 		ok = internal_resolve_type_expression(ast_context, v.y, out)
 		return ok
+	case ^ast.Bad_Expr:
+		return false
 	case:
 		log.warnf("default node kind, internal_resolve_type_expression: %v", v)
 	}
@@ -3480,14 +3482,16 @@ resolve_implicit_selector :: proc(
 ) {
 	if position_context.binary != nil {
 		if position_in_node(position_context.binary, position_context.position) {
-			// We resolve whichever is not the implicit_selector
-			if implicit, ok := position_context.binary.left.derived.(^ast.Implicit_Selector_Expr); ok {
-				if result, ok := resolve_type_expression(ast_context, position_context.binary.right); ok {
+			// We resolve whichever is not the implicit_selector (if any, consider `.A ..= .B`)
+			if implicit, ok := position_context.binary.left.derived.(^ast.Implicit_Selector_Expr); !ok {
+				if result, ok := resolve_type_expression(ast_context, position_context.binary.left); ok {
 					return result, true
 				}
 			}
-			if result, ok := resolve_type_expression(ast_context, position_context.binary.left); ok {
-				return result, true
+			if implicit, ok := position_context.binary.right.derived.(^ast.Implicit_Selector_Expr); !ok {
+				if result, ok := resolve_type_expression(ast_context, position_context.binary.right); ok {
+					return result, true
+				}
 			}
 		}
 	}
