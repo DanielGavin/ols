@@ -42,7 +42,7 @@ In order for `ols` to find symbols for builtin types and procedures, the `builti
 
 In order for the language server to index your files, it must know about your collections.
 
-To do that you can either configure ols via an `ols.json` file (it should be located at the root of your workspace).
+To do that you can configure ols via an `ols.json` (or `ols.jsonc`) file (it should be located at the root of your workspace).
 
 Or you can provide the configuration via your editor of choice.
 
@@ -159,6 +159,11 @@ Options:
 - `profile`: What profile to currently use.
 
 - `profiles`: List of different profiles that describe the environment ols is running under. This allows you to define different operating systems, architectures and defines for `ols` to use during development, easily switching between them using the `profile` configuration.
+
+	- `profiles[].exclude_path`: Excludes workspace-symbol from search if package matches the list. Paths are relative to the workspace root.\
+	  `foo/bar` excludes only that directory;\
+	  `foo/bar/**` excludes base directory and it's descendants;\
+	  `foo/bar/*` excludes only descendants, including nested ones, but not the base directory. 
 
 ### Odinfmt configurations
 
@@ -277,7 +282,7 @@ Configuration of the LSP:
 		"odin": {
 			"command": "ols",
 			"filetypes": ["odin"],
-			"rootPatterns": ["ols.json"]
+			"rootPatterns": ["ols.json", "ols.jsonc"]
 		}
 	}
 }

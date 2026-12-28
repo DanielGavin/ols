@@ -818,6 +818,11 @@ CallArg :: struct {
 
 // Returns false if any of the arguments fail to resolve
 expand_call_args :: proc(ast_context: ^AstContext, call: ^ast.Call_Expr) -> ([]CallArg, bool) {
+	old_current_package := ast_context.current_package
+	defer {
+		ast_context.current_package = old_current_package
+	}
+
 	results := make([dynamic]CallArg, context.temp_allocator)
 	if call == nil {
 		return results[:], true
@@ -2356,6 +2361,11 @@ resolve_index_expr :: proc(ast_context: ^AstContext, index_expr: ^ast.Index_Expr
 
 resolve_selector_call_expr :: proc(ast_context: ^AstContext, v: ^ast.Selector_Call_Expr) -> (Symbol, bool) {
 	selector := Symbol{}
+	old_use_locals := ast_context.use_locals
+	defer {
+		ast_context.use_locals = old_use_locals
+	}
+
 	if ok := internal_resolve_type_expression(ast_context, v.expr, &selector); ok {
 		ast_context.use_locals = false
 
@@ -2973,6 +2983,13 @@ resolve_local_identifier :: proc(
 		return {}, false
 	}
 
+	old_current_package := ast_context.current_package
+	old_use_locals := ast_context.use_locals
+	defer {
+		ast_context.current_package = old_current_package
+		ast_context.use_locals = old_use_locals
+	}
+
 	if local.pkg != "" {
 		ast_context.current_package = local.pkg
 	}
@@ -3025,6 +3042,11 @@ resolve_global_identifier :: proc(
 	symbol: Symbol,
 	ok: bool,
 ) {
+	old_use_locals := ast_context.use_locals
+	defer {
+		ast_context.use_locals = old_use_locals
+	}
+
 	ast_context.use_locals = false
 
 	symbol, ok = resolve_identifier_expr(

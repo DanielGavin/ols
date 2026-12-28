@@ -4839,6 +4839,25 @@ ast_hover_parapoly_struct_with_where_clause :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_hover_poly_struct_field_with_proc_type_parameter :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Box :: struct($T: typeid) {
+			value: T,
+			count: int,
+		}
+
+		Foo :: proc(x: $N) {
+			b: Box(N)
+			_ = b.val{*}ue
+		}
+		`,
+	}
+
+	test.expect_hover(t, &source, "Box.$value: $N")
+}
+
+@(test)
 ast_hover_parapoly_proc_with_where_clause :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test

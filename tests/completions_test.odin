@@ -126,6 +126,97 @@ main::proc(){
 }
 
 @(test)
+ast_completion_magic_snippet_ignores_below_code :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			arr: [8]int
+			arr.{*}
+			_ = "WTF!!!"
+		}
+		`,
+	}
+
+	expected_edit := server.TextEdit {
+		newText = "for i in arr {\n\t$0 \n}",
+		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 7}},
+	}
+
+	expected_additional_edits := []server.TextEdit {
+		{
+			newText = "",
+			range   = {start = {line = 3, character = 3}, end = {line = 3, character = 7}},
+		},
+	}
+
+	// Should be 'for i in arr {\n\t \n}', not 'for i in arr.\n\t\t\t_ = "WTF!!!" {\n\t \n}'
+	test.expect_completion_edits(t, &source, "", "for", expected_edit, expected_additional_edits)
+}
+
+@(test)
+ast_completion_magic_snippet_replaces_typed_text :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			arr: [dynamic]int
+			arr.ap{*}
+		}
+		`,
+	}
+
+	expected_edit := server.TextEdit {
+		newText = "append(&arr, $0)",
+		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 9}},
+	}
+
+	expected_additional_edits := []server.TextEdit {
+		{
+			newText = "",
+			range   = {start = {line = 3, character = 3}, end = {line = 3, character = 7}},
+		},
+	}
+
+	// Should be 'append(&arr, )', not 'append(&arr, )ap'
+	test.expect_completion_edits(t, &source, "", "append", expected_edit, expected_additional_edits)
+}
+
+@(test)
+ast_completion_fake_method_replaces_typed_text :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		main :: proc() {
+			str: string
+			str.foo{*}
+		}
+		`,
+		files = {
+			{
+				name = "lib.odin",
+				source = `package test
+				foo :: proc(s: string, i: int) {}
+				`,
+			},
+		},
+		config = {enable_fake_method = true},
+	}
+
+	expected_edit := server.TextEdit {
+		newText = "foo(str$0)",
+		range   = {start = {line = 3, character = 7}, end = {line = 3, character = 10}},
+	}
+
+	expected_additional_edits := []server.TextEdit {
+		{
+			newText = "",
+			range   = {start = {line = 3, character = 3}, end = {line = 3, character = 7}},
+		},
+	}
+
+	// Should be 'foo(str)', not 'foo(str)foo'
+	test.expect_completion_edits(t, &source, "", "foo", expected_edit, expected_additional_edits)
+}
+
+@(test)
 ast_simple_struct_completion :: proc(t: ^testing.T) {
 	source := test.Source {
 		main     = `package test
@@ -5581,6 +5672,25 @@ ast_completion_parapoly_struct_with_parapoly_child :: proc(t: ^testing.T) {
 }
 
 @(test)
+ast_completion_poly_struct_field_with_proc_type_parameter :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		Box :: struct($T: typeid) {
+			value: T,
+			count: int,
+		}
+
+		Foo :: proc(x: $N) {
+			b: Box(N)
+			b.{*}
+		}
+		`,
+	}
+
+	test.expect_completion_docs(t, &source, ".", {"Box.$value: $N", "Box.count: int"})
+}
+
+@(test)
 ast_completion_fake_method_simple :: proc(t: ^testing.T) {
 	source := test.Source {
 		main = `package test
@@ -5751,6 +5861,57 @@ ast_completion_fake_method_proc_group_single_arg_cursor_position :: proc(t: ^tes
 	}
 	// The proc group 'negate' should have cursor AFTER parentheses since no additional args
 	test.expect_completion_edit_text(t, &source, ".", "negate", "methods.negate(n)$0")
+}
+
+@(test)
+ast_completion_fake_method_grouped_args_cursor_position :: proc(t: ^testing.T) {
+	// Parameters grouped as `a, b: int` are a single ast.Field with multiple names.
+	// The fake method still takes more than just the receiver, so the cursor
+	// placeholder must stay inside the parentheses.
+	source := test.Source {
+		main = `package test
+		import "methods"
+		main :: proc() {
+			n: int
+			n.{*}
+		}
+		`,
+		packages = {
+			{
+				pkg = "methods",
+				source = `package methods
+		grouped :: proc(a, b: int) {}
+		`,
+			},
+		},
+		config = {enable_fake_method = true},
+	}
+	test.expect_completion_edit_text(t, &source, ".", "grouped", "methods.grouped(n$0)")
+}
+
+@(test)
+ast_completion_fake_method_proc_group_grouped_args_cursor_position :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `package test
+		import "methods"
+		main :: proc() {
+			n: int
+			n.{*}
+		}
+		`,
+		packages = {
+			{
+				pkg = "methods",
+				source = `package methods
+		grouped_a :: proc(a, b: int) {}
+		grouped_b :: proc(a, b: int) {}
+		grouped :: proc { grouped_a, grouped_b }
+		`,
+			},
+		},
+		config = {enable_fake_method = true},
+	}
+	test.expect_completion_edit_text(t, &source, ".", "grouped", "methods.grouped(n$0)")
 }
 
 @(test)
