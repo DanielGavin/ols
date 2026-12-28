@@ -550,6 +550,26 @@ bar :: proc () {}
 }
 
 @(test)
+semantic_tokens_multiple_line_attributes :: proc(t: ^testing.T) {
+	src := test.Source {
+		main = `package test
+foo :: proc () {}
+@(private = "file")
+@(deferred_none = foo)
+bar :: proc () {}
+`,
+	}
+
+	test.expect_semantic_tokens(t, &src, {
+		{1, 0,  3, .Function, {.ReadOnly, .Declaration}}, // [0] foo
+		{1, 2,  7, .Property, {.ReadOnly}},               // [1] private
+		{1, 2, 13, .Property, {.ReadOnly}},               // [2] deferred_none
+		{0, 16, 3, .Function, {.ReadOnly}},               // [3] foo
+		{1, 0,  3, .Function, {.ReadOnly, .Declaration}}, // [4] bar
+	})
+}
+
+@(test)
 semantic_tokens_parameter_shadowing :: proc(t: ^testing.T) {
 	src := test.Source {
 		main = `package test
