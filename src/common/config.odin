@@ -36,6 +36,7 @@ Config :: struct {
 	enable_inlay_hints_implicit_return:      bool,
 	enable_inlay_hints_optional_result:      bool,
 	enable_inlay_hints_variable_types:       bool,
+	enable_inlay_hints_using:                bool,
 	enable_procedure_context:                bool,
 	enable_snippets:                         bool,
 	enable_references:                       bool,

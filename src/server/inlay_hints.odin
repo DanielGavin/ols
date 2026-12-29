@@ -19,13 +19,14 @@ get_inlay_hints :: proc(
 	spall.trace(#procedure, document.fullpath)
 
 	Visitor_Data :: struct {
-		document: ^Document,
-		range:    common.Range,
-		symbols:  SymbolAndNodeMap,
-		config:   ^common.Config,
-		hints:    [dynamic]InlayHint,
-		depth:    int,
-		procs:    [dynamic]Proc_Data,
+		document:         ^Document,
+		range:            common.Range,
+		symbols:          SymbolAndNodeMap,
+		config:           ^common.Config,
+		hints:            [dynamic]InlayHint,
+		depth:            int,
+		procs:            [dynamic]Proc_Data,
+		using_hints_seen: map[^ast.Node]struct{},
 	}
 
 	Proc_Data :: struct {
@@ -40,6 +41,10 @@ get_inlay_hints :: proc(
 		config   = config,
 		procs    = make([dynamic]Proc_Data, context.temp_allocator),
 		hints    = make([dynamic]InlayHint, context.temp_allocator),
+	}
+
+	if config.enable_inlay_hints_using {
+		data.using_hints_seen = make(map[^ast.Node]struct{}, context.temp_allocator)
 	}
 
 	visitor := ast.Visitor{
@@ -68,6 +73,7 @@ get_inlay_hints :: proc(
 			add_return_hints(node, data)
 			add_result_hints(node, data)
 			add_variable_type_hints(node, data)
+			add_using_prefix_hint(node, data)
 
 			return visitor
 		},
@@ -210,6 +216,45 @@ get_inlay_hints :: proc(
 		}
 
 		return add_pointer_prefix(type_name, symbol.pointers)
+	}
+
+	add_using_prefix_hint :: proc(node: ^ast.Node, data: ^Visitor_Data) -> (ok: bool) {
+		if !data.config.enable_inlay_hints_using do return
+		_ = node.derived.(^ast.Ident) or_return
+
+		receiver := using_receiver_name(data.symbols[uintptr(node)].using_receiver)
+		if receiver == "" do return
+
+		position := common.token_pos_to_position(node.pos, string(data.document.text))
+		start, end := data.range.start, data.range.end
+		if position.line < start.line || (position.line == start.line && position.character < start.character) ||
+		   position.line > end.line   || (position.line == end.line   && position.character >= end.character) {
+			return
+		}
+
+		// The AST walker visits a selector call's receiver through both the selector and the call
+		if node in data.using_hints_seen do return
+		data.using_hints_seen[node] = {}
+
+		append(&data.hints, InlayHint{position, .Parameter, strings.concatenate({receiver, "."}, allocator=context.temp_allocator)})
+
+		return true
+
+		// Only render receivers whose syntax can be reused as a field accessor.
+		using_receiver_name :: proc(expr: ^ast.Expr) -> string {
+			if expr == nil do return ""
+			#partial switch value in expr.derived {
+			case ^ast.Ident:
+				return value.name if value.name != "_" else ""
+			case ^ast.Selector_Expr:
+				if value.field != nil && value.field.name != "" && value.op.kind == .Period {
+					if base := using_receiver_name(value.expr); base != "" {
+						return strings.concatenate({base, ".", value.field.name}, allocator=context.temp_allocator)
+					}
+				}
+			}
+			return ""
+		}
 	}
 
 	/*
