@@ -17,6 +17,7 @@ import {
 
 import { log, assert, isValidExecutable } from './util';
 import { RunnableCodeLensProvider } from "./run";
+import { DebugSymbolProvider } from "./debug_symbols";
 import { PersistentState } from './persistent_state';
 import { Config } from './config';
 import { fetchRelease, download } from './net';
@@ -107,6 +108,11 @@ export async function activate(context: vscode.ExtensionContext) {
 	);
 
 	context.subscriptions.push(disposable);
+
+	context.subscriptions.push(vscode.languages.registerEvaluatableExpressionProvider(
+		{ scheme: "file", language: "odin" },
+		new DebugSymbolProvider()
+	));
 
 	if (!serverPath) {
 		vscode.window.showErrorMessage("Failed to find ols executable!");
