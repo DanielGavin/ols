@@ -904,6 +904,7 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 	directory := path.dir(forward, context.temp_allocator)
 	package_map := get_package_mapping(file, collection.config, directory)
 	exprs := collect_globals(file)
+	completion_hidden_ranges := get_completion_hidden_ranges(file)
 
 	file_pkg_name := get_symbol_package_name(collection, directory, uri)
 	file_pkg := get_or_create_package(collection, file_pkg_name)
@@ -1150,6 +1151,10 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 			symbol.flags |= {.Mutable}
 		}
 
+		if expr.name_expr != nil && in_completion_hidden_range(completion_hidden_ranges, expr.name_expr.pos.offset) {
+			symbol.flags |= {.CompletionHidden}
+		}
+
 		pkg := get_or_create_package(collection, symbol.pkg)
 
 		if .ObjC in symbol.flags {
@@ -1172,6 +1177,49 @@ collect_symbols :: proc(collection: ^SymbolCollection, file: ast.File, uri: stri
 
 
 	return .None
+}
+
+Completion_Hidden_Range :: struct {
+	start, end: int,
+}
+
+get_completion_hidden_ranges :: proc(file: ast.File, allocator := context.temp_allocator) -> []Completion_Hidden_Range {
+	ranges := make([dynamic]Completion_Hidden_Range, allocator)
+	start := -1
+	for group in file.comments {
+		if group == nil {
+			continue
+		}
+		for c in group.list {
+			if !strings.has_prefix(c.text, "//") {
+				continue
+			}
+			switch strings.trim_space(c.text[2:]) {
+			case "ols: private":
+				if start == -1 {
+					start = c.pos.offset
+				}
+			case "ols: public":
+				if start != -1 {
+					append(&ranges, Completion_Hidden_Range{start, c.pos.offset})
+					start = -1
+				}
+			}
+		}
+	}
+	if start != -1 {
+		append(&ranges, Completion_Hidden_Range{start, len(file.src)})
+	}
+	return ranges[:]
+}
+
+in_completion_hidden_range :: proc(ranges: []Completion_Hidden_Range, offset: int) -> bool {
+	for r in ranges {
+		if offset >= r.start && offset < r.end {
+			return true
+		}
+	}
+	return false
 }
 
 /*
