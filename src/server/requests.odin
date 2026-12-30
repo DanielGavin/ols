@@ -1690,7 +1690,7 @@ request_rename :: proc(params: json.Value, id: RequestId, config: ^common.Config
 	}
 
 	workspace_edit: WorkspaceEdit
-	workspace_edit, ok = get_rename(document, rename_param.newName, rename_param.position)
+	workspace_edit, ok = get_rename(document, rename_param.newName, rename_param.position, config)
 
 	if !ok {
 		return .InternalError
@@ -1737,6 +1737,7 @@ request_references :: proc(
 	locations, ok = get_references(
 		document,
 		reference_param.position,
+		config,
 		include_declaration = reference_param.ctx.includeDeclaration,
 	)
 
@@ -1776,7 +1777,7 @@ request_highlights :: proc(
 	}
 
 	locations: []common.Location
-	locations, ok = get_references(document, highlight_param.position, true)
+	locations, ok = get_references(document, highlight_param.position, config, true)
 
 	if !ok {
 		return .InternalError

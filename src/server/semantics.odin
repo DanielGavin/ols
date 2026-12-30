@@ -1,6 +1,7 @@
 package server
 
 import "base:runtime"
+
 import "core:fmt"
 import "core:log"
 import "core:mem/virtual"
@@ -481,6 +482,7 @@ semantics_range :: proc(text: []u8, offset: int, name: string) -> (range: common
 semantics_references :: proc(
 	document: ^Document,
 	position: common.Position,
+	config: ^common.Config,
 	current_file_only: bool,
 	include_declaration: bool,
 ) -> (
@@ -519,6 +521,11 @@ semantics_references :: proc(
 			continue
 		}
 
+		path := file.export.semantics.files[file.exported.file]
+		if !current_file_only && reference_path_is_excluded(path, config) {
+			continue
+		}
+
 		s := &file.export.semantics
 		is_declaration, marked := declarations[file.export]
 		if !marked {
@@ -545,7 +552,6 @@ semantics_references :: proc(
 		}
 
 		// the offsets are into the text that was checked, which must still be the text
-		path := s.files[file.exported.file]
 		text: []u8
 		if d, is_open := open[key]; is_open {
 			semantics_current(&file, d) or_return
@@ -582,7 +588,10 @@ semantics_references :: proc(
 	}
 
 	// a declaration the checks did not export, such as one in `core`
-	if include_declaration && declaring_key not_in semantics_store.files && (!current_file_only || declaring_key == current_key) {
+	if include_declaration &&
+	   declaring_key not_in semantics_store.files &&
+	   (!current_file_only || declaring_key == current_key) &&
+	   (current_file_only || !reference_path_is_excluded(entity.path, config)) {
 		text: []u8
 		if d, is_open := open[declaring_key]; is_open {
 			text = d.text[:d.used_text]
@@ -603,6 +612,10 @@ semantics_references :: proc(
 
 	if !current_file_only && !local {
 		for key, path in semantics_store.unparsed {
+			if reference_path_is_excluded(path, config) {
+				continue
+			}
+
 			text: []u8
 			if d, is_open := open[key]; is_open {
 				text = d.text[:d.used_text]

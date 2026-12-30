@@ -37,7 +37,7 @@ source_location_display :: proc (
 	location: common.Location,
 	before    := ANSI_WHITE_BG,
 	after     := ANSI_RESET,
-	allocator := context.allocator,
+	allocator := context.temp_allocator,
 ) -> string {
 
 	TAB :: "    "
@@ -147,7 +147,7 @@ compare_expected_slice_set :: proc (
 	actual, expected: []$T,
 	excluded: []T = nil,
 	equals: proc (a, e: T) -> bool,
-	allocator := context.allocator,
+	allocator := context.temp_allocator,
 ) -> (
 	extra_expected: []int,
 	extra_actual:   []int,
