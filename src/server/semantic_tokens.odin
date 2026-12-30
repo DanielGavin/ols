@@ -220,6 +220,13 @@ visit_nodes :: proc(array: []$T/^ast.Node, builder: ^SemanticTokenBuilder) {
 	}
 }
 
+visit_attributes :: proc(attributes: []^ast.Attribute, builder: ^SemanticTokenBuilder) {
+	// parser stores declaration attributes in reverse source order
+	#reverse for attr in attributes {
+		visit_node(attr, builder)
+	}
+}
+
 visit_node :: proc(node: ^ast.Node, builder: ^SemanticTokenBuilder) {
 	if node == nil {
 		return
@@ -244,7 +251,7 @@ visit_node :: proc(node: ^ast.Node, builder: ^SemanticTokenBuilder) {
 	case ^ast.Block_Stmt:
 		visit_nodes(n.stmts, builder)
 	case ^ast.Foreign_Block_Decl:
-		visit_nodes(n.attributes[:], builder)
+		visit_attributes(n.attributes[:], builder)
 		visit_node(n.body, builder)
 	case ^ast.Expr_Stmt:
 		visit_node(n.expr, builder)
@@ -431,7 +438,7 @@ visit_value_decl :: proc(value_decl: ast.Value_Decl, builder: ^SemanticTokenBuil
 	modifiers: SemanticTokenModifiers = value_decl.is_mutable ? {} : {.ReadOnly}
 	modifiers += {.Declaration}
 
-	visit_nodes(value_decl.attributes[:], builder)
+	visit_attributes(value_decl.attributes[:], builder)
 
 	for name in value_decl.names {
 		ident := name.derived.(^ast.Ident) or_continue
@@ -535,7 +542,7 @@ visit_bit_field_fields :: proc(node: ast.Bit_Field_Type, builder: ^SemanticToken
 
 visit_import_decl :: proc(decl: ^ast.Import_Decl, builder: ^SemanticTokenBuilder) {
 
-	visit_nodes(decl.attributes[:], builder)
+	visit_attributes(decl.attributes[:], builder)
 
 	/*
 	hightlight the namespace in the import declaration
