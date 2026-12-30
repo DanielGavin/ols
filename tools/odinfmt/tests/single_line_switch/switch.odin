@@ -44,3 +44,24 @@ f :: proc( very_very_very_very_very_very_very_very_very_very_very_very_very_very
 			}
 	}
 }
+
+nested_switch :: proc() {
+	Nesty :: union {
+		^Nesty,
+		bool,
+	}
+
+	nesty: Nesty
+
+	switch n0 in nesty {
+	case ^Nesty: {
+		switch n1 in n0 {
+		case ^Nesty: {
+			return
+		}
+		case bool:
+		}
+	}
+	case bool:
+	}
+}

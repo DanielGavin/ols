@@ -1111,7 +1111,11 @@ visit_stmt :: proc(
 		if count := len(v.body); count > 0 {
 			set_source_position(p, v.body[0].pos)
 			if count == 1 && p.config.inline_single_stmt_case {
-				document = group(nest(cons_with_opl(document, nest(visit_stmt(p, v.body[0])))))
+				if block, ok := v.body[0].derived.(^ast.Block_Stmt); ok && !block.uses_do {
+					document = cons_with_nopl(document, visit_stmt(p, v.body[0]))
+				} else {
+					document = group(nest(cons_with_opl(document, nest(visit_stmt(p, v.body[0])))))
+				}
 			} else {
 				document = cons(document, nest(cons(newline(1), visit_block_stmts(p, v.body))))
 			}
