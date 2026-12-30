@@ -102,7 +102,7 @@ visit_comment :: proc(p: ^Printer, comment: tokenizer.Token) -> (int, ^Document)
 		if info, is_disabled := p.disabled_lines[comment.pos.line]; is_disabled {
 			p.source_position = comment.pos
 			if info.start_line == comment.pos.line && info.empty {
-				return info.end_line - info.start_line, cons(escape_nest(document), text(info.text))
+				return info.end_line - info.start_line, cons(reset_nest(document), text(info.text))
 			}
 			return 1, empty()
 		} else if comment.pos.line == p.source_position.line && p.source_position.column != 1 {
@@ -189,7 +189,7 @@ visit_disabled :: proc(p: ^Printer, node: ^ast.Node) -> ^Document {
 	pos_one_line_before := node_pos
 	pos_one_line_before.line -= 1
 
-	move := cons(move_line(p, pos_one_line_before), escape_nest(move_line(p, node_pos)))
+	move := cons(move_line(p, pos_one_line_before), reset_nest(move_line(p, node_pos)))
 
 	p.disabled_until_line = disabled_info.end_line
 	p.source_position = node.end

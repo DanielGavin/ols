@@ -244,7 +244,7 @@ build_disabled_lines_info :: proc(p: ^Printer) {
 				empty = true
 				disable_position = comment.pos
 			} else if found_disable && action == "enable" {
-				begin := disable_position.offset - (comment.pos.column - 1)
+				begin := disable_position.offset - (disable_position.column - 1)
 				end := comment.pos.offset + len(comment.text)
 
 				disabled_info := Disabled_Info {

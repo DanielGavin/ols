@@ -35,6 +35,7 @@ Document_Line_Suffix :: struct {
 Document_Nest :: struct {
 	alignment: int, //Is only used when hanging a document
 	negate:    bool,
+	reset:     bool, //Drops all indentation instead of adding or removing one level.
 	document:  ^Document,
 }
 
@@ -111,6 +112,17 @@ escape_nest :: proc(nested_document: ^Document, allocator := context.allocator) 
 	document^ = Document_Nest {
 		document = nested_document,
 		negate   = true,
+	}
+	return document
+}
+
+// Like escape_nest, but drops all indentation however deeply the document is nested. Used for
+// source text that is copied verbatim and already carries its own indentation.
+reset_nest :: proc(nested_document: ^Document, allocator := context.allocator) -> ^Document {
+	document := new(Document, allocator)
+	document^ = Document_Nest {
+		document = nested_document,
+		reset    = true,
 	}
 	return document
 }
@@ -356,7 +368,7 @@ fits :: proc(width: int, list: ^[dynamic]Tuple) -> bool {
 				append(
 					list,
 					Tuple {
-						indentation = data.indentation + (v.negate ? -1 : 1),
+						indentation = v.reset ? 0 : data.indentation + (v.negate ? -1 : 1),
 						mode = data.mode,
 						document = v.document,
 						alignment = data.alignment + v.alignment,
@@ -534,7 +546,7 @@ format :: proc(width: int, list: ^[dynamic]Tuple, builder: ^strings.Builder, p: 
 				append(
 					list,
 					Tuple {
-						indentation = data.indentation + (v.negate ? -1 : 1),
+						indentation = v.reset ? 0 : data.indentation + (v.negate ? -1 : 1),
 						mode = data.mode,
 						document = v.document,
 						alignment = data.alignment + v.alignment,
