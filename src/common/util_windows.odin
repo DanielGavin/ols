@@ -19,8 +19,8 @@ foreign import kernel32 "system:kernel32.lib"
 
 @(default_calling_convention = "std")
 foreign kernel32 {
-	@(link_name = "FormatMessageA")
-	format_message_a :: proc(flags: u32, source: rawptr, message_id: u32, langauge_id: u32, buffer: cstring, size: u32, va: rawptr) -> u32 ---
+	@(link_name = "FormatMessageW")
+	format_message_w :: proc(flags: u32, source: rawptr, message_id: u32, langauge_id: u32, buffer: cstring16, size: u32, va: rawptr) -> u32 ---
 }
 
 get_case_sensitive_path :: proc(
@@ -41,7 +41,7 @@ get_case_sensitive_path :: proc(
 
 	if file == win32.INVALID_HANDLE {
 		when !ODIN_TEST {
-			log.errorf("Failed on get_case_sensitive_path/CreateFileW(%v) at %v", path, location)
+			log.errorf("Failed on get_case_sensitive_path/CreateFileW(%v) at '%v'", path, location)
 			log_last_error()
 		}
 		return path
@@ -66,13 +66,13 @@ get_case_sensitive_path :: proc(
 }
 
 log_last_error :: proc() {
-	err_text: [512]byte
+	err_text: [512]u16
 
 	err := win32.GetLastError()
+	
+	error_string := cstring16( &err_text[0] )
 
-	error_string := cstring(&err_text[0])
-
-	if (format_message_a(
+	if (format_message_w(
 			   FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
 			   nil,
 			   err,
