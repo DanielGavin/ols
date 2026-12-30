@@ -5,6 +5,106 @@ import "core:testing"
 import test "src:testing"
 
 @(test)
+ast_inlay_hints_using_prefix :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `#+feature using-stmt
+		package test
+
+		Point :: struct { x: int }
+		Wrapper :: struct { using point: Point }
+		accept :: proc(x: int) {}
+
+		main :: proc(using thing: ^Point, wrapper: Wrapper) {
+			_ = [[thing.]]x
+			_ = thing.x
+			_ = wrapper.x
+			_ = Point{x = [[thing.]]x}
+			accept(x = [[thing.]]x)
+			{
+				x := 1
+				_ = x
+			}
+
+			using other: struct { y: int }
+			[[other.]]y = 1
+			_ = [[other.]]y
+			_ = other.y
+
+			using inferred := struct { z: int }{}
+			_ = [[inferred.]]z
+		}
+		`,
+		config = {enable_inlay_hints_using = true},
+	}
+	test.expect_inlay_hints(t, &source)
+}
+
+@(test)
+ast_inlay_hints_using_statement_prefix :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `#+feature using-stmt
+		package test
+
+		Point :: struct { move: proc(self: ^Point) }
+		Holder :: struct { point: ^Point }
+		point: ^Point
+
+		main :: proc(holder: Holder) {
+			_ = point
+			{
+				using holder
+				[[holder.]]point->move()
+			}
+			_ = point
+		}
+		`,
+		config = {enable_inlay_hints_using = true},
+	}
+	test.expect_inlay_hints(t, &source)
+}
+
+@(test)
+ast_inlay_hints_using_selector_statement :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `#+feature using-stmt
+		package test
+
+		Foo :: struct { idx: int }
+		Bar :: struct { foo: Foo }
+		main :: proc() {
+			bar: Bar
+			using bar.foo
+			[[bar.foo.]]idx = 12
+			bar.foo.idx = 13
+		}
+		`,
+		config = {enable_inlay_hints_using = true},
+	}
+	test.expect_inlay_hints(t, &source)
+}
+
+@(test)
+ast_inlay_hints_using_statement_with_embedded_fields :: proc(t: ^testing.T) {
+	source := test.Source {
+		main = `#+feature using-stmt
+		package test
+
+		Foo :: struct { idx: int }
+		Bar :: struct { using foo: Foo }
+		accept :: proc(value: Foo) {}
+		main :: proc() {
+			using bar: Bar
+			[[bar.]]idx = 12
+			bar.idx = 13
+			accept(bar)
+		}
+		`,
+		config = {enable_inlay_hints_using = true},
+	}
+	test.expect_inlay_hints(t, &source)
+}
+
+@(test)
 ast_inlay_hints_variable_types :: proc(t: ^testing.T) {
 	source := test.Source {
 		main     = `package test

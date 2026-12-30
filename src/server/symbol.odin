@@ -11,6 +11,7 @@ import "src:spall"
 SymbolAndNode :: struct {
 	symbol:                            Symbol,
 	node:                              ^ast.Node,
+	using_receiver:                    ^ast.Expr, // records which expression brought a bare field name into scope
 	is_unresolved:                     bool,
 	is_selector_expression_unresolved: bool,
 }

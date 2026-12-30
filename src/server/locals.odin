@@ -16,6 +16,7 @@ DocumentLocal :: struct {
 	rhs:             ^ast.Expr,
 	type_expr:       ^ast.Expr,
 	value_expr:      ^ast.Expr,
+	using_receiver:  ^ast.Expr,
 	initializer:     ^ast.Expr, // Keeps the original expression for Objc_Block hover and handler generation after rhs has been reduced to a type.
 	offset:          int,
 	resolved_global: bool, //Some locals have already been resolved and are now in global space
@@ -64,6 +65,7 @@ store_local :: proc(
 	docs: ^ast.Comment_Group = nil,
 	comment: ^ast.Comment_Group = nil,
 	initializer: ^ast.Expr = nil,
+	using_receiver: ^ast.Expr = nil,
 ) {
 	local_group := get_local_group(ast_context)
 	local_stack := &local_group[name]
@@ -81,6 +83,7 @@ store_local :: proc(
 			type_expr = type_expr,
 			value_expr = value_expr,
 			initializer = initializer,
+			using_receiver = using_receiver,
 			offset = offset,
 			resolved_global = resolved_global,
 			local_global = local_global,
@@ -376,16 +379,6 @@ get_locals_value_decl :: proc(file: ast.File, value_decl: ast.Value_Decl, ast_co
 		return
 	}
 
-	if value_decl.is_using {
-		if value_decl.type != nil {
-			get_locals_using(value_decl.type, ast_context)
-		} else {
-			for expr in value_decl.values {
-				get_locals_using(expr, ast_context)
-			}
-		}
-	}
-
 	if value_decl.type != nil {
 		for name, i in value_decl.names {
 			str := get_ast_node_string(value_decl.names[i], file.src)
@@ -417,6 +410,10 @@ get_locals_value_decl :: proc(file: ast.File, value_decl: ast.Value_Decl, ast_co
 				value_decl.comment,
 				len(value_decl.values) > i ? value_decl.values[i] : nil,
 			)
+			if value_decl.is_using {
+				receiver, _ := name.derived.(^ast.Ident)
+				get_locals_using(value_decl.type, ast_context, receiver, value_decl.end.offset)
+			}
 		}
 		return
 	}
@@ -484,6 +481,10 @@ get_locals_value_decl :: proc(file: ast.File, value_decl: ast.Value_Decl, ast_co
 			value_decl.comment,
 			len(value_decl.values) > i ? value_decl.values[i] : nil,
 		)
+		if value_decl.is_using {
+			receiver, _ := name.derived.(^ast.Ident)
+			get_locals_using(expr, ast_context, receiver, value_decl.end.offset)
+		}
 	}
 }
 
@@ -646,58 +647,58 @@ get_locals_block_stmt :: proc(
 	}
 }
 
-get_locals_using :: proc(expr: ^ast.Expr, ast_context: ^AstContext) {
-	if symbol, expr, ok := unwrap_procedure_until_struct_bit_field_or_package(ast_context, expr); ok {
-		#partial switch v in symbol.value {
-		case SymbolPackageValue:
-			if ident, ok := expr.derived.(^ast.Ident); ok {
-				add_using(ast_context, ident.name, symbol.pkg)
-			}
-		case SymbolStructValue:
-			for name, i in v.names {
-				selector := new_type(ast.Selector_Expr, v.types[i].pos, v.types[i].end, ast_context.allocator)
-				selector.expr = expr
-				selector.field = new_type(ast.Ident, v.types[i].pos, v.types[i].end, ast_context.allocator)
-				selector.field.name = name
-				store_local(
-					ast_context,
-					expr,
-					selector,
-					0,
-					name,
-					false,
-					ast_context.non_mutable_only,
-					{.Mutable},
-					"",
-					false,
-				)
-			}
-		case SymbolBitFieldValue:
-			for name, i in v.names {
-				selector := new_type(ast.Selector_Expr, v.types[i].pos, v.types[i].end, ast_context.allocator)
-				selector.expr = expr
-				selector.field = new_type(ast.Ident, v.types[i].pos, v.types[i].end, ast_context.allocator)
-				selector.field.name = name
-				store_local(
-					ast_context,
-					expr,
-					selector,
-					0,
-					name,
-					false,
-					ast_context.non_mutable_only,
-					{.Mutable},
-					"",
-					false,
-				)
-			}
+get_locals_using :: proc(expr: ^ast.Expr, ast_context: ^AstContext, receiver: ^ast.Expr, offset: int) {
+	symbol, base, ok := unwrap_procedure_until_struct_bit_field_or_package(ast_context, expr)
+	if !ok {
+		return
+	}
+
+	names: []string
+	types: []^ast.Expr
+	#partial switch value in symbol.value {
+	case SymbolPackageValue:
+		if ident, ok := base.derived.(^ast.Ident); ok {
+			add_using(ast_context, ident.name, symbol.pkg)
 		}
+		return
+	case SymbolStructValue:
+		names, types = value.names, value.types
+	case SymbolBitFieldValue:
+		names, types = value.names, value.types
+	}
+
+	for name, i in names {
+		field_type := types[i]
+		if field_type == nil {
+			continue
+		}
+		selector := new_type(ast.Selector_Expr, field_type.pos, field_type.end, ast_context.allocator)
+		selector.expr = base
+		selector.field = new_type(ast.Ident, field_type.pos, field_type.end, ast_context.allocator)
+		selector.field.name = name
+		lhs := expr
+		if receiver != nil {
+			lhs = receiver
+		}
+		store_local(
+			ast_context,
+			lhs,
+			selector,
+			offset,
+			name,
+			false,
+			ast_context.non_mutable_only,
+			{.Mutable},
+			"",
+			false,
+			using_receiver = receiver,
+		)
 	}
 }
 
 get_locals_using_stmt :: proc(stmt: ast.Using_Stmt, ast_context: ^AstContext) {
-	for u in stmt.list {
-		get_locals_using(u, ast_context)
+	for expr in stmt.list {
+		get_locals_using(expr, ast_context, expr, stmt.end.offset)
 	}
 }
 
@@ -1269,10 +1270,8 @@ get_locals_proc_param_and_results :: proc(
 					)
 
 					if .Using in arg.flags {
-						using_stmt: ast.Using_Stmt
-						using_stmt.list = make([]^ast.Expr, 1, context.temp_allocator)
-						using_stmt.list[0] = arg.type
-						get_locals_using_stmt(using_stmt, ast_context)
+						receiver, _ := name.derived.(^ast.Ident)
+						get_locals_using(arg.type, ast_context, receiver, proc_lit.body.pos.offset)
 					}
 				} else {
 					str := get_ast_node_string(name, file.src)

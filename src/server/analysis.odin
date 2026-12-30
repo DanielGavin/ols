@@ -2735,8 +2735,12 @@ resolve_symbol_proc_first_return_symbol :: proc(ast_context: ^AstContext, symbol
 	return {}, false
 }
 
-resolve_type_identifier :: proc(ast_context: ^AstContext, node: ast.Ident) -> (Symbol, bool) {
-	return internal_resolve_type_identifier(ast_context, node)
+resolve_type_identifier :: proc(
+	ast_context: ^AstContext,
+	node: ast.Ident,
+	using_receiver: ^^ast.Expr = nil,
+) -> (Symbol, bool) {
+	return internal_resolve_type_identifier(ast_context, node, using_receiver)
 }
 
 lookup_document_import :: proc(ast_context: ^AstContext, fullpath, name: string) -> (Package, bool) {
@@ -2751,7 +2755,11 @@ lookup_document_import :: proc(ast_context: ^AstContext, fullpath, name: string)
 	return {}, false
 }
 
-internal_resolve_type_identifier :: proc(ast_context: ^AstContext, node: ast.Ident) -> (Symbol, bool) {
+internal_resolve_type_identifier :: proc(
+	ast_context: ^AstContext,
+	node: ast.Ident,
+	using_receiver: ^^ast.Expr = nil,
+) -> (Symbol, bool) {
 
 	spall.trace(#procedure, node.name)
 
@@ -2801,6 +2809,9 @@ internal_resolve_type_identifier :: proc(ast_context: ^AstContext, node: ast.Ide
 	}
 
 	if local, ok := get_local(ast_context^, node); ok && (ast_context.use_locals || local.local_global) {
+		if using_receiver != nil {
+			using_receiver^ = local.using_receiver
+		}
 		return resolve_local_identifier(ast_context, node, &local)
 	}
 

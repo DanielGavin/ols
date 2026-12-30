@@ -107,6 +107,11 @@
 			"description": "Turn on inlay hints for inferred variable and constant types.",
 			"default": false
 		},
+		"enable_inlay_hints_using": {
+			"type": "boolean",
+			"description": "Show the receiver prefix on implicit field accesses introduced by using statements, declarations, or procedure parameters.",
+			"default": false
+		},
 		"enable_procedure_snippet": {
 			"type": "boolean",
 			"description": "Use snippets when completing procedures—adds parenthesis after the name.",

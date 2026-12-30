@@ -107,6 +107,8 @@ Options:
 
 - `enable_inlay_hints_variable_types`: Turn on inlay hints for inferred variable and constant types.
 
+- `enable_inlay_hints_using`: Show the receiver prefix (e.g. `thing.` or `bar.foo.`) on implicit field accesses introduced by `using` statements, declarations, or procedure parameters.
+
 - `enable_semantic_tokens`: Turns on syntax highlighting.
 
 - `enable_snippets`: Turns on builtin snippets
